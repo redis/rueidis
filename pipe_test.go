@@ -1841,18 +1841,20 @@ func TestBlockWriteWithYieldBeforeFlush(t *testing.T) {
 
 func TestPipeShouldYield(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		enabled bool
-		replied int // completed calls raise recvs, the upper half of wrCounter, but not waits
-		waits   int
-		yielded bool
-		want    bool
+		name      string
+		enabled   bool
+		replied   int // completed calls raise recvs, the upper half of wrCounter, but not waits
+		waits     int
+		lastWaits uint32
+		want      bool
 	}{
 		{name: "disabled", enabled: false, waits: 2, want: false},
 		{name: "single caller", enabled: true, waits: 1, want: false},
 		{name: "single caller after earlier replies", enabled: true, replied: 3, waits: 1, want: false},
-		{name: "concurrent callers", enabled: true, waits: 2, want: true},
-		{name: "already yielded since the last flush", enabled: true, waits: 2, yielded: true, want: false},
+		{name: "concurrent callers, first yield since the last flush", enabled: true, waits: 2, want: true},
+		{name: "more callers since the last yield", enabled: true, waits: 3, lastWaits: 2, want: true},
+		{name: "no new caller since the last yield", enabled: true, waits: 2, lastWaits: 2, want: false},
+		{name: "fewer callers since the last yield", enabled: true, waits: 2, lastWaits: 3, want: false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := &pipe{yieldBeforeFlush: c.enabled}
@@ -1863,9 +1865,13 @@ func TestPipeShouldYield(t *testing.T) {
 			for range c.waits {
 				p.incrWaits()
 			}
-			if got := p.shouldYield(c.yielded); got != c.want {
-				t.Fatalf("shouldYield(%v) with waits=%d, recvs=%d: got %v, want %v",
-					c.yielded, p.loadWaits(), p.loadRecvs(), got, c.want)
+			waits, got := p.shouldYield(c.lastWaits)
+			if got != c.want {
+				t.Fatalf("shouldYield(%d) with waits=%d, recvs=%d: got %v, want %v",
+					c.lastWaits, p.loadWaits(), p.loadRecvs(), got, c.want)
+			}
+			if got && waits != uint32(c.waits) {
+				t.Fatalf("shouldYield(%d) returned waits=%d, want %d", c.lastWaits, waits, c.waits)
 			}
 		})
 	}
