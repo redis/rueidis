@@ -246,10 +246,9 @@ type ClientOption struct {
 	// It cannot be used together with YieldBeforeFlush.
 	MaxFlushDelay time.Duration
 
-	// YieldBeforeFlush makes the pipeline write loop yield before flushing when other callers are using the same
-	// connection, and keep yielding while the number of those callers keeps increasing, so that their commands join
-	// the same write system call. It reduces CPU usage like MaxFlushDelay but without a fixed delay.
-	// It cannot be used together with MaxFlushDelay.
+	// YieldBeforeFlush makes the pipeline write loop yield once before flushing when other callers are using the
+	// same connection, so that their commands join the same write system call. It reduces CPU usage like
+	// MaxFlushDelay but without a fixed delay. It cannot be used together with MaxFlushDelay.
 	YieldBeforeFlush bool
 
 	// ClusterOption is the options for the redis cluster client.

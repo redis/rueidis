@@ -560,7 +560,7 @@ func (p *pipe) _backgroundWrite() (err error) {
 		flushDelay = p.maxFlushDelay
 		flushStart = time.Time{}
 
-		lastWaits uint32
+		yielded bool
 	)
 
 	for err == nil {
@@ -569,17 +569,16 @@ func (p *pipe) _backgroundWrite() (err error) {
 				flushStart = time.Now()
 			}
 			if p.w.Buffered() != 0 {
-				if p.yieldFlush {
-					if waits := p.loadWaits(); waits > 1 && waits > lastWaits {
-						lastWaits = waits
-						runtime.Gosched()
-						continue
-					}
+				// Let concurrent callers enqueue more commands into this write syscall, at most once per flush.
+				if p.yieldFlush && !yielded && p.loadWaits() > 1 {
+					yielded = true
+					runtime.Gosched()
+					continue
 				}
 				if err = p.w.Flush(); err != nil {
 					break
 				}
-				lastWaits = 0
+				yielded = false
 			}
 			ones[0], multi, ch = p.queue.WaitForWrite()
 			if flushDelay != 0 && p.loadWaits() > 1 { // do not delay for sequential usage
