@@ -66,38 +66,38 @@ type wire interface {
 var _ wire = (*pipe)(nil)
 
 type pipe struct {
-	conn             net.Conn
-	clhks            atomic.Value // closed hook, invoked after the conn is closed
-	queue            queue
-	cache            CacheStore
-	pshks            atomic.Pointer[pshks] // pubsub hook, registered by the SetPubSubHooks
-	error            atomic.Pointer[errs]
-	r                *bufio.Reader
-	w                *bufio.Writer
-	close            chan struct{}
-	onInvalidations  func([]RedisMessage)
-	ssubs            *subs // pubsub smessage subscriptions
-	nsubs            *subs // pubsub  message subscriptions
-	psubs            *subs // pubsub pmessage subscriptions
-	r2p              *r2p
-	pingTimer        *time.Timer // timer for background ping
-	authTimer        *time.Timer // timer for refreshing dynamic auth credentials, written once in _newPipe
-	lftmTimer        *time.Timer // lifetime timer, written once in _newPipe
-	info             map[string]RedisMessage
-	authRefreshAt    atomic.Pointer[time.Time]
-	timeout          time.Duration
-	pinggap          time.Duration
-	maxFlushDelay    time.Duration
-	lftm             time.Duration // lifetime
-	wrCounter        atomic.Uint64
-	version          int32
-	blcksig          int32
-	state            int32
-	bgState          int32
-	r2ps             bool // identify this pipe is used for resp2 pubsub or not
-	noNoDelay        bool
-	optIn            bool
-	yieldBeforeFlush bool
+	conn            net.Conn
+	clhks           atomic.Value // closed hook, invoked after the conn is closed
+	queue           queue
+	cache           CacheStore
+	pshks           atomic.Pointer[pshks] // pubsub hook, registered by the SetPubSubHooks
+	error           atomic.Pointer[errs]
+	r               *bufio.Reader
+	w               *bufio.Writer
+	close           chan struct{}
+	onInvalidations func([]RedisMessage)
+	ssubs           *subs // pubsub smessage subscriptions
+	nsubs           *subs // pubsub  message subscriptions
+	psubs           *subs // pubsub pmessage subscriptions
+	r2p             *r2p
+	pingTimer       *time.Timer // timer for background ping
+	authTimer       *time.Timer // timer for refreshing dynamic auth credentials, written once in _newPipe
+	lftmTimer       *time.Timer // lifetime timer, written once in _newPipe
+	info            map[string]RedisMessage
+	authRefreshAt   atomic.Pointer[time.Time]
+	timeout         time.Duration
+	pinggap         time.Duration
+	maxFlushDelay   time.Duration
+	lftm            time.Duration // lifetime
+	wrCounter       atomic.Uint64
+	version         int32
+	blcksig         int32
+	state           int32
+	bgState         int32
+	r2ps            bool // identify this pipe is used for resp2 pubsub or not
+	noNoDelay       bool
+	optIn           bool
+	yieldFlush      bool
 }
 
 type pipeFn func(ctx context.Context, connFn func(ctx context.Context) (net.Conn, error), option *ClientOption) (p *pipe, err error)
@@ -120,11 +120,11 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 		r:    bufio.NewReaderSize(conn, option.ReadBufferEachConn),
 		w:    bufio.NewWriterSize(conn, option.WriteBufferEachConn),
 
-		timeout:          option.ConnWriteTimeout,
-		pinggap:          option.Dialer.KeepAlive,
-		maxFlushDelay:    option.MaxFlushDelay,
-		noNoDelay:        option.DisableTCPNoDelay,
-		yieldBeforeFlush: option.YieldBeforeFlush,
+		timeout:       option.ConnWriteTimeout,
+		pinggap:       option.Dialer.KeepAlive,
+		maxFlushDelay: option.MaxFlushDelay,
+		noNoDelay:     option.DisableTCPNoDelay,
+		yieldFlush:    option.YieldBeforeFlush,
 
 		r2ps:  r2ps,
 		optIn: isOptIn(option.ClientTrackingOptions),
@@ -569,10 +569,12 @@ func (p *pipe) _backgroundWrite() (err error) {
 				flushStart = time.Now()
 			}
 			if p.w.Buffered() != 0 {
-				if waits, ok := p.shouldYield(lastWaits); ok {
-					lastWaits = waits
-					runtime.Gosched()
-					continue
+				if p.yieldFlush {
+					if waits := p.loadWaits(); waits > 1 && waits > lastWaits {
+						lastWaits = waits
+						runtime.Gosched()
+						continue
+					}
 				}
 				if err = p.w.Flush(); err != nil {
 					break
@@ -604,14 +606,6 @@ func (p *pipe) _backgroundWrite() (err error) {
 		}
 	}
 	return
-}
-
-func (p *pipe) shouldYield(lastWaits uint32) (uint32, bool) {
-	if !p.yieldBeforeFlush {
-		return 0, false
-	}
-	waits := p.loadWaits()
-	return waits, waits > 1 && waits > lastWaits
 }
 
 func (p *pipe) _backgroundRead() (err error) {
