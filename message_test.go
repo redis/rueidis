@@ -1082,6 +1082,21 @@ func TestRedisResult(t *testing.T) {
 		if _, err := (RedisResult{val: RedisMessage{typ: '-'}}).AsGeosearch(); err == nil {
 			t.Fatal("AsGeosearch not failed as expected")
 		}
+		// malformed: empty nested entry
+		if _, err := (RedisResult{val: slicemsg('*', []RedisMessage{
+			slicemsg('*', []RedisMessage{}),
+		})}).AsGeosearch(); err == nil {
+			t.Fatal("AsGeosearch not failed as expected")
+		}
+		// malformed: coordinates with a single element
+		if _, err := (RedisResult{val: slicemsg('*', []RedisMessage{
+			slicemsg('*', []RedisMessage{
+				strmsg('$', "k1"),
+				slicemsg('*', []RedisMessage{strmsg(',', "1.0")}),
+			}),
+		})}).AsGeosearch(); err == nil || err.Error() != "got 1, expected 2" {
+			t.Fatalf("AsGeosearch not failed as expected %v", err)
+		}
 		//WithDist, WithHash, WithCoord
 		if ret, _ := (RedisResult{val: slicemsg('*', []RedisMessage{
 			slicemsg('*', []RedisMessage{
