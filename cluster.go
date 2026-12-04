@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -33,6 +35,7 @@ type clusterClient struct {
 	stopCh       chan struct{}
 	sc           call
 	rslots       [][]NodeInfo
+	unresolved   [][2]int64 // advertised slot ranges without an online primary
 	mu           sync.RWMutex
 	stop         uint32
 	cmd          Builder
@@ -156,7 +159,81 @@ func (c *clusterClient) refresh(ctx context.Context) (err error) {
 }
 
 func (c *clusterClient) lazyRefresh() {
-	c.sc.DelayDo(c.clusterRefreshStartDelay(), c._refresh)
+	c.scheduleRefresh(c.clusterRefreshStartDelay())
+}
+
+func (c *clusterClient) scheduleRefresh(delay time.Duration) {
+	if atomic.LoadUint32(&c.stop) != 0 {
+		return
+	}
+	c.sc.DelayDo(delay, c._lazyRefresh)
+	if atomic.LoadUint32(&c.stop) != 0 {
+		c.sc.Expedite(0)
+	}
+}
+
+func (c *clusterClient) errorRefresh() {
+	within := min(c.refreshInterval()/2, c.clusterRefreshMaxDelay())
+	var delay time.Duration
+	if within > 0 {
+		delay = time.Duration(util.FastRand(int(within)))
+	}
+	c.scheduleRefresh(delay)
+	c.sc.Expedite(within)
+}
+
+func (c *clusterClient) _lazyRefresh() error {
+	for {
+		if atomic.LoadUint32(&c.stop) != 0 {
+			return ErrClosing
+		}
+		c.sc.mu.Lock()
+		last := c.sc.ts
+		c.sc.mu.Unlock()
+		left := c.refreshInterval() - time.Since(last)
+		if left <= 0 {
+			return c._refresh()
+		}
+		timer := time.NewTimer(left)
+		select {
+		case <-timer.C:
+		case <-c.stopCh:
+			timer.Stop()
+			return ErrClosing
+		}
+	}
+}
+
+func (c *clusterClient) refreshInterval() time.Duration {
+	c.mu.RLock()
+	n := len(c.conns)
+	c.mu.RUnlock()
+	return min(max(time.Duration(n)*time.Millisecond, 250*time.Millisecond), time.Second)
+}
+
+func (c *clusterClient) waitRefresh(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if atomic.LoadUint32(&c.stop) != 0 {
+		return ErrClosing
+	}
+	fl := c.sc.next()
+	c.errorRefresh()
+	select {
+	case <-fl.ch:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if atomic.LoadUint32(&c.stop) != 0 {
+			return ErrClosing
+		}
+		return fl.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.stopCh:
+		return ErrClosing
+	}
 }
 
 func (c *clusterClient) clusterRefreshStartDelay() time.Duration {
@@ -205,9 +282,16 @@ type clusterslots struct {
 	useShards bool
 }
 
-func (s clusterslots) parse(tls bool) map[string]group {
+// clusterTopology is a parsed CLUSTER SLOTS/SHARDS reply.
+type clusterTopology struct {
+	groups        map[string]group // keyed by primary address
+	replicaGroups []group          // online replicas of shards without an online primary
+	unresolved    [][2]int64       // slot ranges of shards without an online primary
+}
+
+func (s clusterslots) parse(tls bool) clusterTopology {
 	if !s.useShards {
-		return parseSlots(s.reply.val, s.addr)
+		return clusterTopology{groups: parseSlots(s.reply.val, s.addr)}
 	}
 	return parseShards(s.reply.val, s.addr, tls)
 }
@@ -238,11 +322,17 @@ func (c *clusterClient) _refresh() (err error) {
 		return err
 	}
 
-	groups := result.parse(c.opt.TLSConfig != nil)
+	topology := result.parse(c.opt.TLSConfig != nil)
+	groups := topology.groups
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
 		for _, nodeInfo := range g.nodes[1:] {
+			conns[nodeInfo.Addr] = connrole{conn: c.connFn(nodeInfo.Addr, c.opt)}
+		}
+	}
+	for _, g := range topology.replicaGroups {
+		for _, nodeInfo := range g.nodes {
 			conns[nodeInfo.Addr] = connrole{conn: c.connFn(nodeInfo.Addr, c.opt)}
 		}
 	}
@@ -267,11 +357,27 @@ func (c *clusterClient) _refresh() (err error) {
 
 	wslots := [16384]conn{}
 	var rslots [][]NodeInfo
-	for _, g := range groups {
-
-		for i, nodeInfo := range g.nodes {
-			g.nodes[i].conn = conns[nodeInfo.Addr].conn
+	prepareNodes := func(nodes nodes) {
+		for i, nodeInfo := range nodes {
+			nodes[i].conn = conns[nodeInfo.Addr].conn
 		}
+		if c.opt.SendToReplicas != nil && c.opt.EnableReplicaAZInfo && (c.opt.ReadNodeSelector != nil || len(nodes) > 1) {
+			var wg sync.WaitGroup
+			for i := 0; i < len(nodes); i += 4 { // batch AZ() for every 4 connections
+				for j := i + 1; j < i+4 && j < len(nodes); j++ {
+					wg.Add(1)
+					go func(wg *sync.WaitGroup, info *NodeInfo) {
+						info.AZ = info.conn.AZ()
+						wg.Done()
+					}(&wg, &nodes[j])
+				}
+				nodes[i].AZ = nodes[i].conn.AZ()
+				wg.Wait()
+			}
+		}
+	}
+	for _, g := range groups {
+		prepareNodes(g.nodes)
 
 		switch {
 		case c.opt.ReplicaOnly && c.opt.SendToReplicas == nil && len(g.nodes) > 1:
@@ -284,20 +390,6 @@ func (c *clusterClient) _refresh() (err error) {
 		case c.opt.SendToReplicas != nil:
 			if len(rslots) == 0 { // lazy init
 				rslots = make([][]NodeInfo, 16384)
-			}
-			if c.opt.EnableReplicaAZInfo && (c.opt.ReadNodeSelector != nil || len(g.nodes) > 1) {
-				var wg sync.WaitGroup
-				for i := 0; i < len(g.nodes); i += 4 { // batch AZ() for every 4 connections
-					for j := i + 1; j < i+4 && j < len(g.nodes); j++ {
-						wg.Add(1)
-						go func(wg *sync.WaitGroup, info *NodeInfo) {
-							info.AZ = info.conn.AZ()
-							wg.Done()
-						}(&wg, &g.nodes[j])
-					}
-					g.nodes[i].AZ = g.nodes[i].conn.AZ()
-					wg.Wait()
-				}
 			}
 			if len(g.nodes) > 1 {
 				for _, slot := range g.slots {
@@ -334,11 +426,55 @@ func (c *clusterClient) _refresh() (err error) {
 			}
 		}
 	}
+	// Shards without an online primary serve reads from their online replicas.
+	// Writes are never routed to them; their slots stay empty in wslots.
+	if c.opt.SendToReplicas != nil && len(topology.replicaGroups) > 0 {
+		if len(rslots) == 0 {
+			rslots = make([][]NodeInfo, 16384)
+		}
+		for _, g := range topology.replicaGroups {
+			prepareNodes(g.nodes)
+			selectorNodes := g.nodes
+			if c.opt.ReadNodeSelector != nil {
+				// keep index 0 as the primary position; it has no conn while the primary is missing
+				selectorNodes = make(nodes, len(g.nodes)+1)
+				copy(selectorNodes[1:], g.nodes)
+			}
+			for _, slot := range g.slots {
+				for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
+					if wslots[i] != nil {
+						continue
+					}
+					if c.opt.ReadNodeSelector != nil {
+						rslots[i] = selectorNodes
+						continue
+					}
+					rIndex := c.opt.ReplicaSelector(uint16(i), g.nodes)
+					if rIndex < 0 || rIndex >= len(g.nodes) {
+						rIndex = 0
+					}
+					rslots[i] = nodes{g.nodes[rIndex]}
+				}
+			}
+		}
+	}
 
 	var removes []conn
 	var replaced map[conn]conn
 
 	c.mu.Lock()
+	if atomic.LoadUint32(&c.stop) != 0 {
+		for addr, fresh := range conns {
+			if old, ok := c.conns[addr]; !ok || old.conn != fresh.conn {
+				removes = append(removes, fresh.conn)
+			}
+		}
+		c.mu.Unlock()
+		for _, cc := range removes {
+			cc.Close()
+		}
+		return ErrClosing
+	}
 	// redirectOrNew may have changed c.conns while the lock was released above.
 	// Reconcile here, otherwise the conns it added are dropped without being closed.
 	for addr, cc := range c.conns {
@@ -360,7 +496,7 @@ func (c *clusterClient) _refresh() (err error) {
 		}
 	}
 	if replaced != nil {
-		for _, g := range groups {
+		for _, g := range append(slices.Collect(maps.Values(groups)), topology.replicaGroups...) {
 			hit := false
 			for i := range g.nodes {
 				if _, ok := replaced[g.nodes[i].conn]; ok {
@@ -389,6 +525,7 @@ func (c *clusterClient) _refresh() (err error) {
 	}
 	c.wslots = wslots
 	c.rslots = rslots
+	c.unresolved = topology.unresolved
 	c.conns = conns
 	c.mu.Unlock()
 
@@ -519,8 +656,10 @@ func parseSlots(slots RedisMessage, defaultAddr string) map[string]group {
 
 // parseShards - map redis shards for each redis nodes/addresses
 // defaultAddr is needed in case the node does not know its own IP
-func parseShards(shards RedisMessage, defaultAddr string, tls bool) map[string]group {
-	groups := make(map[string]group, len(shards.values()))
+// Shards with advertised slots, online replicas, and no online primary are
+// reported in unresolved and replicaGroups.
+func parseShards(shards RedisMessage, defaultAddr string, tls bool) clusterTopology {
+	topology := clusterTopology{groups: make(map[string]group, len(shards.values()))}
 	for _, v := range shards.values() {
 		m := -1
 		shard, _ := v.AsMap()
@@ -555,10 +694,13 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) map[string]g
 		}
 		if m >= 0 {
 			g.nodes[0], g.nodes[m] = g.nodes[m], g.nodes[0]
-			groups[g.nodes[0].Addr] = g
+			topology.groups[g.nodes[0].Addr] = g
+		} else if len(g.slots) > 0 && len(g.nodes) > 0 {
+			topology.unresolved = append(topology.unresolved, g.slots...)
+			topology.replicaGroups = append(topology.replicaGroups, g)
 		}
 	}
-	return groups
+	return topology
 }
 
 func (c *clusterClient) runClusterTopologyRefreshment() {
@@ -583,14 +725,7 @@ func (c *clusterClient) _pick(slot uint16, toReplica bool) (p conn) {
 		}
 	} else if toReplica && c.rslots != nil {
 		if nodes := c.rslots[slot]; len(nodes) > 0 {
-			rIndex := 0
-			if c.opt.ReadNodeSelector != nil {
-				rIndex = c.opt.ReadNodeSelector(slot, nodes)
-				if rIndex < 0 || rIndex >= len(nodes) {
-					rIndex = 0
-				}
-			}
-			p = nodes[rIndex].conn
+			p = nodes[selectReadNode(slot, nodes, c.opt.ReadNodeSelector)].conn
 		}
 	} else {
 		p = c.wslots[slot]
@@ -599,16 +734,66 @@ func (c *clusterClient) _pick(slot uint16, toReplica bool) (p conn) {
 	return p
 }
 
+// selectReadNode returns the selected index, falling back to the first node with a conn.
+// nodes[0] has no conn when its shard has no online primary.
+func selectReadNode(slot uint16, nodes nodes, selector ReadNodeSelectorFunc) int {
+	rIndex := 0
+	if selector != nil {
+		rIndex = selector(slot, nodes)
+	}
+	if rIndex >= 0 && rIndex < len(nodes) && nodes[rIndex].conn != nil {
+		return rIndex
+	}
+	for i := range nodes {
+		if nodes[i].conn != nil {
+			return i
+		}
+	}
+	return 0
+}
+
 func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (p conn, err error) {
-	if p = c._pick(slot, toReplica); p == nil {
-		if err := c.refresh(ctx); err != nil {
+	if p = c._pick(slot, toReplica); p != nil {
+		return p, nil
+	}
+	for {
+		if err = c.waitRefresh(ctx); err != nil {
 			return nil, err
 		}
-		if p = c._pick(slot, toReplica); p == nil {
+		if p = c._pick(slot, toReplica); p != nil {
+			return p, nil
+		}
+		if !c.retry || !c.unresolvedOnly([]uint16{slot}) {
 			return nil, ErrNoSlot
 		}
 	}
-	return p, nil
+}
+
+// unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
+func (c *clusterClient) unresolvedOnly(slots []uint16) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.unresolved == nil {
+		return false
+	}
+	found := false
+	for _, slot := range slots {
+		if slot == cmds.InitSlot || c.wslots[slot] != nil {
+			continue
+		}
+		advertised := false
+		for _, r := range c.unresolved {
+			if int64(slot) >= r[0] && int64(slot) <= r[1] {
+				advertised = true
+				break
+			}
+		}
+		if !advertised {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode RedirectMode) conn {
@@ -743,14 +928,9 @@ func (c *clusterClient) _pickMulti(multi []Completed) (retries *connretry, init 
 			if c.opt.SendToReplicas(cmd) {
 				if nodes := c.rslots[slot]; len(nodes) > 0 {
 					bm.Set(i)
-					rIndex := 0
-					if c.opt.ReadNodeSelector != nil {
-						rIndex = c.opt.ReadNodeSelector(slot, nodes)
-						if rIndex < 0 || rIndex >= len(nodes) {
-							rIndex = 0
-						} else if rIndex != 0 { // the default itor[i] is 0
-							itor[i] = rIndex
-						}
+					rIndex := selectReadNode(slot, nodes, c.opt.ReadNodeSelector)
+					if rIndex != 0 { // the default itor[i] is 0
+						itor[i] = rIndex
 					}
 					cc = nodes[rIndex].conn
 				}
@@ -840,15 +1020,24 @@ func (c *clusterClient) _pickMulti(multi []Completed) (retries *connretry, init 
 
 func (c *clusterClient) pickMulti(ctx context.Context, multi []Completed) (*connretry, bool, error) {
 	conns, hasInit := c._pickMulti(multi)
-	if conns == nil {
-		if err := c.refresh(ctx); err != nil {
+	if conns != nil {
+		return conns, hasInit, nil
+	}
+	for {
+		if err := c.waitRefresh(ctx); err != nil {
 			return nil, false, err
 		}
-		if conns, hasInit = c._pickMulti(multi); conns == nil {
+		if conns, hasInit = c._pickMulti(multi); conns != nil {
+			return conns, hasInit, nil
+		}
+		slots := make([]uint16, len(multi))
+		for i, cmd := range multi {
+			slots[i] = cmd.Slot()
+		}
+		if !c.retry || !c.unresolvedOnly(slots) {
 			return nil, false, ErrNoSlot
 		}
 	}
-	return conns, hasInit, nil
 }
 
 func isMulti(cmd Completed) bool {
@@ -1380,14 +1569,7 @@ func (c *clusterClient) _pickMultiCache(multi []CacheableTTL) *connretrycache {
 			slot := cmd.Cmd.Slot()
 			if c.opt.SendToReplicas(Completed(cmd.Cmd)) {
 				if nodes := c.rslots[slot]; len(nodes) > 0 {
-					rIndex := 0
-					if c.opt.ReadNodeSelector != nil {
-						rIndex = c.opt.ReadNodeSelector(slot, nodes)
-						if rIndex < 0 || rIndex >= len(nodes) {
-							rIndex = 0
-						}
-					}
-					p = nodes[rIndex].conn
+					p = nodes[selectReadNode(slot, nodes, c.opt.ReadNodeSelector)].conn
 				}
 			} else {
 				p = c.wslots[slot]
@@ -1418,15 +1600,24 @@ func (c *clusterClient) _pickMultiCache(multi []CacheableTTL) *connretrycache {
 
 func (c *clusterClient) pickMultiCache(ctx context.Context, multi []CacheableTTL) (*connretrycache, error) {
 	conns := c._pickMultiCache(multi)
-	if conns == nil {
-		if err := c.refresh(ctx); err != nil {
+	if conns != nil {
+		return conns, nil
+	}
+	for {
+		if err := c.waitRefresh(ctx); err != nil {
 			return nil, err
 		}
-		if conns = c._pickMultiCache(multi); conns == nil {
+		if conns = c._pickMultiCache(multi); conns != nil {
+			return conns, nil
+		}
+		slots := make([]uint16, len(multi))
+		for i, cmd := range multi {
+			slots[i] = cmd.Cmd.Slot()
+		}
+		if !c.retry || !c.unresolvedOnly(slots) {
 			return nil, ErrNoSlot
 		}
 	}
-	return conns, nil
 }
 
 func (c *clusterClient) resultcachefn(
@@ -1716,6 +1907,7 @@ func (c *clusterClient) Mode() ClientMode {
 func (c *clusterClient) Close() {
 	if atomic.CompareAndSwapUint32(&c.stop, 0, 1) {
 		close(c.stopCh)
+		c.sc.Expedite(0)
 	}
 
 	c.mu.RLock()
