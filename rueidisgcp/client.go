@@ -12,15 +12,18 @@ import (
 
 // Option configures what NewClient and ResolveClientOption add to a rueidis.ClientOption:
 // IAM credentials (WithIAMOptions, WithDefaultIAM) or Token Auth credentials
-// (WithTokenAuth). Settings rueidis already has a field for, such as addresses and
-// timeouts, are set on the rueidis.ClientOption itself. Later options override earlier ones
-// of the same kind; IAM and Token Auth options can't be combined.
+// (WithTokenAuth), and zone-aware replica reads (WithZoneAwareReads). WithReadYourWrites
+// configures the client NewClient returns. Settings rueidis already has a field for, such
+// as addresses and timeouts, are set on the rueidis.ClientOption itself. Later options
+// override earlier ones of the same kind; IAM and Token Auth options can't be combined.
 type Option func(*config)
 
 // config collects the Options of one NewClient or ResolveClientOption call.
 type config struct {
-	iam   *IAMAuthOptions   // IAM settings (WithIAMOptions, WithDefaultIAM); nil when not given
-	token *TokenAuthOptions // Token Auth settings (WithTokenAuth); nil when not given
+	iam                  *IAMAuthOptions   // IAM settings (WithIAMOptions, WithDefaultIAM); nil when not given
+	token                *TokenAuthOptions // Token Auth settings (WithTokenAuth); nil when not given
+	zoneAwareReads       bool              // WithZoneAwareReads
+	readYourWritesWindow time.Duration     // WithReadYourWrites; 0 when not given
 }
 
 // newConfig applies opts in order, skipping nil ones.
@@ -58,6 +61,11 @@ var errNoEndpoint = errors.New("rueidisgcp: no endpoint: set ClientOption.InitAd
 // ctx bounds credential setup; a ctx that has ended by then stops NewClient before it
 // connects. rueidis connects and authenticates while it builds the client, so setup needs
 // working credentials. Token refreshes never use ctx.
+//
+// If the reader endpoint refuses connections because the instance has no replicas, NewClient
+// connects to the primary endpoint, and switches to the reader endpoint once it accepts
+// connections. With WithReadYourWrites, reads of a hash slot the client has just written to go
+// to the primary.
 func NewClient(ctx context.Context, option rueidis.ClientOption, opts ...Option) (rueidis.Client, error) {
 	opt, err := ResolveClientOption(ctx, option, opts...)
 	if err != nil {
@@ -66,7 +74,7 @@ func NewClient(ctx context.Context, option rueidis.ClientOption, opts ...Option)
 	if err := ctx.Err(); err != nil {
 		return nil, err // rueidis.NewClient takes no context
 	}
-	return rueidis.NewClient(opt)
+	return connect(opt, newConfig(opts).readYourWritesWindow)
 }
 
 // ResolveClientOption returns the rueidis.ClientOption NewClient would connect with, without
@@ -85,6 +93,9 @@ func ResolveClientOption(ctx context.Context, option rueidis.ClientOption, opts 
 	}
 	if field := callerAuthField(option); field != "" && cfg.token != nil {
 		return rueidis.ClientOption{}, fmt.Errorf("rueidisgcp: ClientOption.%s conflicts with WithTokenAuth, which supplies the AUTH token", field)
+	}
+	if cfg.zoneAwareReads && option.ReplicaOnly && len(option.Standalone.ReplicaAddress) == 0 {
+		return rueidis.ClientOption{}, errZoneAwareReadsReplicaOnly
 	}
 	opt := withDefaults(option)
 	if cfg.iam != nil {
@@ -110,6 +121,12 @@ func ResolveClientOption(ctx context.Context, option rueidis.ClientOption, opts 
 			return rueidis.ClientOption{}, err
 		}
 		opt.AuthCredentialsFn = p.AuthCredentialsFn()
+	}
+	if cfg.zoneAwareReads {
+		var err error
+		if opt, err = withZoneAwareReads(ctx, opt); err != nil {
+			return rueidis.ClientOption{}, err
+		}
 	}
 	return opt, nil
 }

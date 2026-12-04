@@ -18,6 +18,12 @@
 //     value or your own source. Secret Manager and your own source are re-read regularly, so
 //     a rotated token reaches live connections.
 //
+// Two more Options are about replica reads:
+//   - WithZoneAwareReads sends the reads of a cluster to replicas in the caller's zone
+//     first, using DetectCurrentGCPZone.
+//   - WithReadYourWrites keeps the reads of a hash slot on the primary for a while after the
+//     client writes to it.
+//
 // ResolveClientOption returns the same rueidis.ClientOption without connecting, for
 // rueidis.NewClient or other rueidis modules such as rueidisotel.
 package rueidisgcp

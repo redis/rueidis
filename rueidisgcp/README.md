@@ -238,7 +238,7 @@ Run the unit tests with Go's race detector:
 go test -v -race .
 ```
 
-The unit tests need no cloud access. `TestRefreshTolerance_LiveConnection` also runs against a local Redis on `127.0.0.1:6379` (the repository's `docker compose` setup) and is skipped when none is running. `TestTokenAuth_LiveRotation` rotates a token on that local Redis with an ACL user and a key named for each run, which it deletes afterwards, and checks with `ACL LOG` that no AUTH failed; set `RUEIDISGCP_TEST_ADDR` to use another address.
+The unit tests need no cloud access. `TestRefreshTolerance_LiveConnection` also runs against a local Redis on `127.0.0.1:6379` (the repository's `docker compose` setup) and is skipped when none is running. `TestTokenAuth_LiveRotation` rotates a token on that local Redis with an ACL user and a key named for each run, which it deletes afterwards, and checks with `ACL LOG` that no AUTH failed; set `RUEIDISGCP_TEST_ADDR` to use another address. `TestNewClientZoneAwareReads` runs against the local cluster on `127.0.0.1:7001` and is skipped when none is running.
 
 Programs for manual checks live in `examples/`, a separate Go module, so they aren't part of the `rueidisgcp` module. Run them from the `examples` directory, for example `go run ./accelerated_test`:
 
@@ -252,11 +252,59 @@ Programs for manual checks live in `examples/`, a separate Go module, so they ar
 
 ---
 
-## 2. In-Transit Encryption (TLS)
+## 2. Replica Reads
+
+Besides the reader endpoint routing above, `rueidisgcp` can send the reads of a cluster to replicas in the zone of the caller, and keep the reads of keys the client has just written on the primary.
+
+### 2.1 Zone-Aware Replica Reads (Cluster Mode Enabled)
+
+With `WithZoneAwareReads()`, read-only commands go to a replica in the zone of the caller first, avoiding the latency and the cross-zone network charges of other zones, then to replicas in other zones, and then to the primary:
+
+```go
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
+	InitAddress: []string{"10.0.0.15:6379"}, // discovery endpoint
+}, rueidisgcp.WithDefaultIAM(), rueidisgcp.WithZoneAwareReads())
+```
+
+`WithZoneAwareReads` enables `EnableReplicaAZInfo` and, unless already set, uses the same `SendToReplicas` as with a reader endpoint, and `rueidis.AZAffinityNodeSelector` with the detected zone as `ReadNodeSelector`. If `ReplicaSelector` is set, it picks the replica instead, and `ReadNodeSelector` stays unset: rueidis doesn't take both. `ReplicaOnly`, which sends every command to replicas, is an error. With a reader endpoint, it changes nothing: the reader endpoint, not the client, picks the replica. `ResolveClientOption` applies it too, for `rueidisotel.NewClient` and other constructors.
+
+`DetectCurrentGCPZone` returns the zone of the caller, such as `us-central1-a`. It uses the `GCP_ZONE` or `CLOUD_ZONE` environment variable if set, and otherwise asks the Compute Engine metadata server with [`cloud.google.com/go/compute/metadata`](https://pkg.go.dev/cloud.google.com/go/compute/metadata). That library retries some transient failures, such as 5xx and 429 responses and, on Linux, refused or reset connections, at most 5 times with backoff. The lookup stops after 5 seconds, or when its context ends if sooner. A full resource path, such as `projects/123456789/zones/us-central1-a`, is reduced to the zone name. It returns an error if the zone can't be determined, such as outside Google Cloud without `GCP_ZONE`. `WithZoneAwareReads` then makes `NewClient` and `ResolveClientOption` return that error, rather than create a client that ignores zones.
+
+Zone matching needs the servers to report their availability zone. Valkey reports it when its `availability-zone` config is set. Otherwise, reads are spread across all replicas.
+
+### 2.2 Reader Endpoint (Cluster Mode Disabled)
+
+With a reader endpoint in `Standalone.ReplicaAddress` (see [Cluster Mode Disabled with a Reader Endpoint](#cluster-mode-disabled-with-a-reader-endpoint)), the client sends:
+
+| Commands | To |
+|---|---|
+| Read-only commands, such as `GET`, `MGET`, `HGETALL` and `EVAL_RO`, sent with `Do`, `DoStream`, or `DoMulti` with only reads | Reader endpoint |
+| Writes, blocking commands, transactions, and `DoMulti` batches with a write | Primary endpoint |
+| Commands sent with `DoCache`, `DoMultiCache`, `Dedicated` or `Dedicate` | Primary endpoint |
+
+- **No replicas.** Memorystore keeps the reader endpoint of an instance without replicas, but refuses its connections with `ERR no replicas found`. If that happens when the client is created, `NewClient` connects to the primary endpoint, and tries the reader endpoint again after 10s, then at most 5 minutes apart, until it accepts connections: new commands then use it. Subscriptions, streams and dedicated clients started before stay on the primary endpoint. If all replicas go away while the client runs, reads return errors until a replica is back: Memorystore doesn't send reader endpoint connections to the primary. Other constructors, given the `ClientOption` from `ResolveClientOption`, don't fall back to the primary endpoint.
+- **Failovers.** Memorystore closes the connections of both endpoints with `ERR role change occurred`. Commands in flight fail, and rueidis reconnects on the next command.
+- **Spreading reads.** The reader endpoint balances connections, not commands, across the replicas. By default, a client opens up to 4 connections to it, fewer with less than 4 CPUs. Set `PipelineMultiplex` for more connections, and `ConnLifetime` so that connections, with their reads, also move to replicas added later.
+
+### 2.3 Read Your Writes
+
+With `WithReadYourWrites(window)`, after the client writes to a hash slot, reads of that slot go to the primary for `window`, or 500ms if `window <= 0`. Choose a window longer than the replication lag of your instance. It works with `WithZoneAwareReads` and with a reader endpoint:
+
+```go
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
+	InitAddress: []string{"10.0.0.15:6379"}, // discovery endpoint
+}, rueidisgcp.WithZoneAwareReads(), rueidisgcp.WithReadYourWrites(500*time.Millisecond))
+```
+
+Only writes sent with `Do` and `DoMulti` are tracked: writes sent with `Dedicated`, `Dedicate`, `DoStream` or `DoMultiStream`, and writes made by other clients, are not. `NewClient` applies it by wrapping the client, so `ResolveClientOption` ignores it.
+
+---
+
+## 3. In-Transit Encryption (TLS)
 
 Instances with in-transit encryption turned on accept only TLS connections. rueidis supports TLS through `ClientOption.TLSConfig`: set it to a `tls.Config` that trusts the instance's server CA certificates. `NewClient` and `ResolveClientOption` keep the `TLSConfig` you set, so TLS works the same with IAM authentication, without it, and with `rueidis.NewClient`. TLS needs no extra role on the workload identity.
 
-### 2.1 Get the Server CA Certificates
+### 3.1 Get the Server CA Certificates
 
 The instance's server CA mode decides where the certificates come from:
 
@@ -282,7 +330,7 @@ gcloud privateca pools get-ca-certs SERVER_CA_POOL --output-file=server-ca.pem
 
 The Memorystore commands need read access to the instance, for example `roles/memorystore.viewer`. The CA Service command needs `privateca.caPools.get` on the pool (`roles/privateca.poolReader`).
 
-### 2.2 Connect with TLS
+### 3.2 Connect with TLS
 
 Build a `tls.Config` from the saved file:
 
@@ -320,7 +368,7 @@ client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
 * **Nodes are checked by IP address.** Leave `ServerName` empty: rueidis then checks each node's certificate against the IP address it dials, including the node addresses it finds in cluster mode. Set `ServerName` only to check against another name.
 * **Keep verification on.** A certificate from another CA fails the handshake with `x509: certificate signed by unknown authority`. Don't set `InsecureSkipVerify`.
 
-### 2.3 Live Check
+### 3.3 Live Check
 
 `live_tls` (in `examples/`) builds its `TLSConfig` this way, connects to a real instance the way `NewClient` does, PINGs every node (each one a separate TLS handshake) and runs SET and GET. Run it from the `examples` directory, on a VM in the instance's VPC network:
 

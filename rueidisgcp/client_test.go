@@ -392,12 +392,13 @@ func TestNewClient_ConnectsWithoutAuth(t *testing.T) {
 }
 
 // fakeValkey is a minimal RESP3 server for the NewClient tests. It answers HELLO with the
-// server information rueidis reads and every other command with +OK, and records the
-// commands it receives.
+// server information rueidis reads and every other command with +OK, or every command
+// with errReply when it is set, and records the commands it receives.
 type fakeValkey struct {
-	ln   net.Listener
-	mu   sync.Mutex
-	cmds [][]string
+	ln       net.Listener
+	mu       sync.Mutex
+	cmds     [][]string
+	errReply string
 }
 
 // newFakeValkey starts a fakeValkey on loopback; it stops when the test ends.
@@ -427,6 +428,14 @@ func (f *fakeValkey) command(name string) []string {
 	return nil
 }
 
+// setErrReply makes the server answer every command with errReply, such as
+// "ERR no replicas found", or normally if errReply is empty.
+func (f *fakeValkey) setErrReply(errReply string) {
+	f.mu.Lock()
+	f.errReply = errReply
+	f.mu.Unlock()
+}
+
 func (f *fakeValkey) serve() {
 	for {
 		c, err := f.ln.Accept()
@@ -450,9 +459,13 @@ func (f *fakeValkey) handle(c net.Conn) {
 		}
 		f.mu.Lock()
 		f.cmds = append(f.cmds, args)
+		errReply := f.errReply
 		f.mu.Unlock()
 		reply := "+OK\r\n"
-		if strings.EqualFold(args[0], "HELLO") {
+		switch {
+		case errReply != "":
+			reply = "-" + errReply + "\r\n"
+		case strings.EqualFold(args[0], "HELLO"):
 			reply = helloReply
 		}
 		if _, err := io.WriteString(c, reply); err != nil {
