@@ -46,7 +46,7 @@ const (
 	// don't query the cluster at the same moment.
 	defaultShardsRefreshInterval = 10 * time.Second
 	// setupTimeout caps one-off setup calls (credential discovery, the first Token Auth
-	// read) when the caller's context has no earlier deadline.
+	// read) and connecting, when the caller's context has no earlier deadline.
 	setupTimeout = 15 * time.Second
 )
 
@@ -62,6 +62,13 @@ var errNoEndpoint = errors.New("rueidisgcp: no endpoint: set ClientOption.InitAd
 // connects. rueidis connects and authenticates while it builds the client, so setup needs
 // working credentials. Token refreshes never use ctx.
 //
+// Memorystore IAM backend errors (ERR_IAM_EXHAUSTED, ERR_IAM_OTHER) during the handshake are
+// retried with backoff until ctx ends, or for at most 15s when ctx has no earlier deadline;
+// ctx is checked between connection attempts, not during one. Memorystore also answers an
+// invalid username with ERR_IAM_OTHER, so that error is retried only a few times for a
+// username other than "default" (or none). When an ACL rule refuses CLIENT TRACKING, the
+// error says so.
+//
 // If the reader endpoint refuses connections because the instance has no replicas, NewClient
 // connects to the primary endpoint, and switches to the reader endpoint once it accepts
 // connections. With WithReadYourWrites, reads of a hash slot the client has just written to go
@@ -71,15 +78,16 @@ func NewClient(ctx context.Context, option rueidis.ClientOption, opts ...Option)
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err // rueidis.NewClient takes no context
-	}
-	return connect(opt, newConfig(opts).readYourWritesWindow)
+	return connectWithRetries(ctx, opt, newConfig(opts).readYourWritesWindow)
 }
 
 // ResolveClientOption returns the rueidis.ClientOption NewClient would connect with, without
 // connecting, for callers who build the client themselves (rueidis.NewClient,
 // rueidisotel.NewClient) or want to inspect it.
+//
+// The option keeps the credentials, the defaults and the dial gate of WithIAMOptions.
+// Building the client that way skips NewClient's connect-time handling: the retries of
+// Memorystore IAM backend errors during the handshake, and the CLIENT TRACKING hint.
 func ResolveClientOption(ctx context.Context, option rueidis.ClientOption, opts ...Option) (rueidis.ClientOption, error) {
 	cfg := newConfig(opts)
 	if len(option.InitAddress) == 0 {
@@ -108,6 +116,7 @@ func ResolveClientOption(ctx context.Context, option rueidis.ClientOption, opts 
 			return rueidis.ClientOption{}, err
 		}
 		opt.AuthCredentialsFn = p.AuthCredentialsFn()
+		installDialGate(&opt) // after an ERR_IAM_* rejection, new dials wait with backoff
 	}
 	if cfg.token != nil {
 		tok := *cfg.token // a copy, so the caller's Option is not changed

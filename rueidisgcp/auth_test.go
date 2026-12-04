@@ -1,10 +1,14 @@
 package rueidisgcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +19,8 @@ import (
 	"github.com/redis/rueidis"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/impersonate"
+	"google.golang.org/api/option"
 )
 
 // mockTokenSource simulates a Google OAuth2 token source with configurable expiry and call tracking.
@@ -792,5 +798,140 @@ func TestNewBaseSource_EarlyTokenRefresh(t *testing.T) {
 	}
 	if _, err := NewIAMTokenProvider(context.Background(), IAMAuthOptions{CustomTokenSource: &mockTokenSource{}}); err != nil || looked.Load() {
 		t.Fatalf("CustomTokenSource: err = %v, ADC looked up = %v", err, looked.Load())
+	}
+}
+
+const impersonatedSA = "sa@p.iam.gserviceaccount.com"
+
+// With ImpersonateSA, the tokens come from impersonate.CredentialsTokenSource for that
+// account, with Delegates and the scopes, DefaultCloudPlatformScope when none are set. No
+// Lifetime is set: with one, the library would hand out a single token forever. No option is
+// passed, so ADC impersonates, and the context the library keeps for later token requests is
+// never cancelled. CustomTokenSource takes precedence, and a failed setup names the account.
+func TestNewBaseSource_Impersonation(t *testing.T) {
+	orig := impersonateTokenSource
+	defer func() { impersonateTokenSource = orig }()
+	var got impersonate.CredentialsConfig
+	var nopts int
+	var cancellable bool
+	impersonateTokenSource = func(ctx context.Context, cfg impersonate.CredentialsConfig, opts ...option.ClientOption) (oauth2.TokenSource, error) {
+		got, nopts, cancellable = cfg, len(opts), ctx.Done() != nil
+		return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "imp", Expiry: time.Now().Add(time.Hour)}), nil
+	}
+	delegates := []string{"d1@p.iam.gserviceaccount.com", "d2@p.iam.gserviceaccount.com"}
+	for _, tc := range []struct {
+		name         string
+		scopes, want []string
+	}{
+		{"default scope", nil, []string{DefaultCloudPlatformScope}},
+		{"own scopes", []string{"scope-a"}, []string{"scope-a"}},
+	} {
+		got = impersonate.CredentialsConfig{}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		p, err := NewIAMTokenProvider(ctx, IAMAuthOptions{ImpersonateSA: impersonatedSA, Delegates: delegates, Scopes: tc.scopes})
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got.TargetPrincipal != impersonatedSA || !slices.Equal(got.Scopes, tc.want) || !slices.Equal(got.Delegates, delegates) ||
+			got.Lifetime != 0 || nopts != 0 || cancellable {
+			t.Errorf("%s: config %+v, %d options, cancellable ctx %v; want %s with scopes %v, the delegates, no Lifetime, no options and a ctx that is never cancelled",
+				tc.name, got, nopts, cancellable, impersonatedSA, tc.want)
+		}
+		if tok, err := p.Token(context.Background()); err != nil || tok.AccessToken != "imp" {
+			t.Errorf("%s: token %v, %v; want imp", tc.name, tok, err)
+		}
+	}
+
+	got = impersonate.CredentialsConfig{}
+	custom := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "custom", Expiry: time.Now().Add(time.Hour)})
+	p, err := NewIAMTokenProvider(context.Background(), IAMAuthOptions{CustomTokenSource: custom, ImpersonateSA: impersonatedSA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := p.Token(context.Background()); err != nil || tok.AccessToken != "custom" || got.TargetPrincipal != "" {
+		t.Errorf("CustomTokenSource: token %v, %v, impersonated %q; want the custom token without impersonation", tok, err, got.TargetPrincipal)
+	}
+
+	cause := errors.New("google: could not find default credentials")
+	impersonateTokenSource = func(context.Context, impersonate.CredentialsConfig, ...option.ClientOption) (oauth2.TokenSource, error) {
+		return nil, cause
+	}
+	if _, err := NewIAMTokenProvider(context.Background(), IAMAuthOptions{ImpersonateSA: impersonatedSA}); !errors.Is(err, cause) ||
+		!strings.Contains(err.Error(), "rueidisgcp: impersonating "+impersonatedSA) {
+		t.Errorf("setup error: got %v, want the cause, with the account named", err)
+	}
+}
+
+// roundTripFunc is an http.RoundTripper made of a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Impersonated tokens are renewed RefreshBuffer before they expire, like ADC's, although the
+// library's own cache renews them only 10s before: it shares its token object with
+// rueidisgcp's cache. The test goes through the real impersonate.CredentialsTokenSource, which
+// asks generateAccessToken for the account, with the delegation chain as resource names, the
+// default scope and a 1h lifetime. A token lasts 13s here and RefreshBuffer is 12s, so 1.5s
+// later rueidisgcp gets a new one, where the library on its own would hand out the old one.
+func TestNewBaseSource_ImpersonationEarlyRefresh(t *testing.T) {
+	const url = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + impersonatedSA + ":generateAccessToken"
+	var issued atomic.Int32
+	var unexpected atomic.Pointer[string] // the first request that isn't the expected one
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Delegates []string `json:"delegates"`
+			Lifetime  string   `json:"lifetime"`
+			Scope     []string `json:"scope"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if r.Method != http.MethodPost || r.URL.String() != url || req.Lifetime != "3600s" ||
+			!slices.Equal(req.Scope, []string{DefaultCloudPlatformScope}) ||
+			!slices.Equal(req.Delegates, []string{"projects/-/serviceAccounts/d@p.iam.gserviceaccount.com"}) {
+			s := fmt.Sprintf("%s %s %s", r.Method, r.URL, body)
+			unexpected.CompareAndSwap(nil, &s)
+		}
+		resp, _ := json.Marshal(map[string]string{
+			"accessToken": fmt.Sprintf("tok-%d", issued.Add(1)),
+			"expireTime":  time.Now().Add(13 * time.Second).UTC().Format(time.RFC3339Nano),
+		})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(resp)),
+			Request:    r,
+		}, nil
+	})
+	orig := impersonateTokenSource
+	defer func() { impersonateTokenSource = orig }()
+	impersonateTokenSource = func(ctx context.Context, cfg impersonate.CredentialsConfig, opts ...option.ClientOption) (oauth2.TokenSource, error) {
+		return impersonate.CredentialsTokenSource(ctx, cfg, append(opts, option.WithHTTPClient(&http.Client{Transport: rt}))...)
+	}
+	p, err := NewIAMTokenProvider(context.Background(), IAMAuthOptions{
+		ImpersonateSA: impersonatedSA,
+		Delegates:     []string{"d@p.iam.gserviceaccount.com"},
+		RefreshBuffer: 12 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := func() string {
+		t.Helper()
+		tok, err := p.Token(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok.AccessToken
+	}
+	if a, b := token(), token(); a != "tok-1" || b != "tok-1" {
+		t.Fatalf("tokens %s, %s; want tok-1 twice: a fresh token is reused", a, b)
+	}
+	time.Sleep(1500 * time.Millisecond) // 11.5s left: inside RefreshBuffer, outside the library's 10s
+	if got := token(); got != "tok-2" {
+		t.Fatalf("token %s, want tok-2: a token within RefreshBuffer of expiring is renewed", got)
+	}
+	if s := unexpected.Load(); s != nil {
+		t.Fatalf("unexpected request: %s", *s)
 	}
 }

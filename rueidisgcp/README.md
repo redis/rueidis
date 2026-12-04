@@ -14,6 +14,9 @@
 
 * **The rueidis way:** pass any `rueidis.ClientOption`, with as many addresses as you need in `InitAddress` and `Standalone.ReplicaAddress`.
 * **IAM authentication:** OAuth2 access tokens from ADC (GKE Workload Identity, the metadata server, or a service account key in `GOOGLE_APPLICATION_CREDENTIALS`), or from your own `oauth2.TokenSource`.
+* **Service account impersonation:** `ImpersonateSA`, with optional `Delegates`, gets the tokens for another service account through ADC, for example one that can reach an instance in another project.
+* **IAM backend errors:** Memorystore answers `ERR_IAM_EXHAUSTED` when its IAM backend is over quota, and `ERR_IAM_OTHER` for an invalid username or a transient IAM backend error; Google recommends retrying them with exponential backoff, `ERR_IAM_OTHER` once the username is valid. `NewClient` retries those errors while connecting, with exponential backoff, and after such an error new connections wait before dialing.
+* **ACL policies:** when an ACL rule refuses the `CLIENT TRACKING` that rueidis sends on new connections, `NewClient`'s error says so (see 1.8).
 * **Token Auth:** for instances with Token Auth, the auth token comes from Secret Manager (recommended), a fixed value or your own source. Secret Manager and your own source are re-read regularly, so a rotated token reaches live connections.
 * **Token rotation on live connections:** connections re-AUTH with a new token before the old one expires, spread out so they don't all re-AUTH at once.
 * **Refresh failure tolerance:** if a refresh fails, live connections keep the last valid token, and `OnCredentialError` reports the error.
@@ -95,11 +98,42 @@ client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
 | `CustomTokenSource`      | ADC                                                                    | Where access tokens come from                                                                            |
 | `Username`               | `ClientOption.Username`, else `"default"` (`DefaultIAMUsername`) | The AUTH username                                                                                        |
 | `Scopes`                 | `cloud-platform` (`DefaultCloudPlatformScope`)                     | OAuth2 scopes requested from ADC; not used with `CustomTokenSource`                                    |
+| `ImpersonateSA`          | none                                                                   | A service account for ADC to impersonate: the tokens are issued for it, with `Scopes`                    |
+| `Delegates`              | none                                                                   | Delegation chain for `ImpersonateSA`                                                                   |
 | `RefreshBuffer`          | 3m45s (`DefaultRefreshBuffer`)                                       | How long before expiry a token is replaced; live connections re-AUTH in the first half of that window    |
 | `FetchTimeout`           | 10s (`DefaultTokenFetchTimeout`)                                     | Cap on one token fetch; zero or negative means the default                                               |
 | `DisableProactiveReauth` | `false`                                                              | When true, live connections aren't re-AUTHed; every new connection still gets a fresh token              |
 | `MaxAuthPerSecond`       | 0 (off)                                                                | Limits how many AUTHs the client sends per second; N connections at once wait up to about N/rate seconds |
 | `OnCredentialError`      | none                                                                   | Receives token fetch errors while live connections keep the last valid token                             |
+
+#### Use Another Identity
+
+Impersonate a service account, for example one that can reach an instance in another project:
+
+```go
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{InitAddress: []string{"10.0.0.15:6379"}},
+	rueidisgcp.WithIAMOptions(rueidisgcp.IAMAuthOptions{
+		ImpersonateSA: "memorystore-reader@database-project.iam.gserviceaccount.com",
+	}),
+)
+```
+
+ADC impersonates the account with [`impersonate.CredentialsTokenSource`](https://pkg.go.dev/google.golang.org/api/impersonate#CredentialsTokenSource), so it needs `roles/iam.serviceAccountTokenCreator` on the impersonated account, and the impersonated account needs `roles/memorystore.dbConnectionUser`. The tokens last an hour and are renewed like ADC's (see 1.5). A denied impersonation fails `NewClient`, at its first token request.
+
+For other credentials, such as a service account key that isn't ADC's, pass their token source as `CustomTokenSource`, which takes precedence over `ImpersonateSA`. To impersonate with such credentials, pass an `impersonate.CredentialsTokenSource` built with `option.WithTokenSource` and their token source.
+
+```go
+key, err := os.ReadFile("/secrets/valkey-client.json")
+if err != nil {
+	log.Fatal(err)
+}
+creds, err := google.CredentialsFromJSONWithType(ctx, key, google.ServiceAccount, rueidisgcp.DefaultCloudPlatformScope)
+if err != nil {
+	log.Fatal(err)
+}
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{InitAddress: []string{"10.0.0.15:6379"}},
+	rueidisgcp.WithIAMOptions(rueidisgcp.IAMAuthOptions{CustomTokenSource: creds.TokenSource}))
+```
 
 #### Connect with Token Auth
 
@@ -140,7 +174,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
 })
 ```
 
-This skips the Memorystore defaults; `rueidisgcp.ResolveClientOption` returns a `rueidis.ClientOption` with both the defaults and the credentials. `provider.Token(ctx)` returns the current access token, for example to check that ADC works.
+This skips the Memorystore defaults; `rueidisgcp.ResolveClientOption` returns a `rueidis.ClientOption` with the defaults, the credentials and, with an IAM option, the dial gate (see 1.6). A client built from it skips `NewClient`'s retries while connecting and its `CLIENT TRACKING` hint. `provider.Token(ctx)` returns the current access token, for example to check that ADC works.
 
 #### Use with Other rueidis Modules
 
@@ -156,6 +190,9 @@ locker, err := rueidislock.NewLocker(rueidislock.LockerOption{
 // rueidisotel builds the client itself, so pass it the ClientOption rueidisgcp prepared:
 option, err := rueidisgcp.ResolveClientOption(ctx, rueidis.ClientOption{InitAddress: []string{"10.0.0.15:6379"}},
 	rueidisgcp.WithDefaultIAM())
+if err != nil {
+	log.Fatal(err) // the credential setup failed: don't build a client from the empty option
+}
 client, err := rueidisotel.NewClient(option)
 ```
 
@@ -169,6 +206,7 @@ client, err := rueidisotel.NewClient(option)
 | `ClusterOption`  | `ShardsRefreshInterval` 10s, `PreferInitAddressRefresh` on and `PreferClusterShards` on, so every 10s the client reads the cluster topology from the discovery endpoint with `CLUSTER SHARDS`. Used only if you set none of the three. Other `ClusterOption` fields, such as `MaxMovedRedirections`, don't affect this |
 | `SendToReplicas` | Read-only commands that don't block go to the replicas; set only with `Standalone.ReplicaAddress`                                                                                                                                                                                        |
 | `DialCtxFn`      | After a dial to an address fails, new dials to it fail at once with the same error for a random time: up to 50ms after the first failure, doubling with each failure in a row, up to 1s. A successful dial resets it, and so does a minute without dials there. A node that comes back at the same address can wait up to 1s for its first dial. The addresses in `InitAddress` and `Standalone.ReplicaAddress` (the discovery, primary and reader endpoints) are dialed as usual, without the wait. Set only when you set neither `DialCtxFn` nor `DialFn` |
+| `DialCtxFn` (with an IAM option) | Wrapped by the dial gate (see 1.6); the `DialCtxFn` above, or your own `DialCtxFn` or `DialFn`, still does the dialing |
 
 The cluster settings are left out when `Standalone.ReplicaAddress` is set. rueidis ignores them when it ends up with a single-node client.
 
@@ -201,6 +239,7 @@ Each of these follows Google's [Valkey client best practices](https://docs.cloud
 
 * **When tokens are refreshed.** A token is replaced `RefreshBuffer` (3m45s) before it expires. Live connections re-AUTH with the new token at a random time in the first half of that window, so they don't all re-AUTH in the same second. `DisableProactiveReauth` turns this off; new connections still get a fresh token.
 * **Why 3m45s.** It is the margin Google's own auth library uses ([`defaultExpiryDelta` in `cloud.google.com/go/auth`](https://github.com/googleapis/google-cloud-go/blob/auth/v0.24.0/auth/auth.go#L47-L49)): the metadata server can keep handing out the old token until 4 minutes before it expires, so asking earlier could get the same token again. rueidisgcp passes the same margin to Application Default Credentials (`EarlyTokenRefresh`), so their own token cache renews at the same point. The Go OAuth2 library applies it only to metadata-server credentials.
+* **Impersonated tokens** (`ImpersonateSA`) last an hour and are renewed the same way, `RefreshBuffer` before they expire.
 * **Custom token sources.** rueidisgcp asks for a new token once the current one has less than `RefreshBuffer` left. A `CustomTokenSource` that caches tokens must hand out a new one by then; otherwise live connections re-AUTH with the old token.
 * **When a refresh fails.** Live connections keep the last valid token, and the refresh is retried about every 30 seconds. `OnCredentialError` receives each error. If the last token expires before a refresh succeeds, live connections stay authenticated (their re-AUTH is skipped), but new connections fail with `NOAUTH` until a token can be fetched again. Those `NOAUTH` errors go to the commands that opened the connections, not to `OnCredentialError`. With `DisableProactiveReauth`, an expired token isn't handed out at all: new connections fail with the token fetch error itself (`rueidisgcp: token acquisition failed: …`), not `NOAUTH`, and `OnCredentialError` isn't called. The same happens before the first fetch has succeeded.
 * **Token fetches are capped.** Each fetch waits at most `FetchTimeout` (10s); a fetch that times out counts as a failed one. While a timed-out fetch is still hanging, the next fetches fail at once instead of waiting another `FetchTimeout`, and a new fetch is tried after 3×`FetchTimeout`.
@@ -216,21 +255,30 @@ Each of these follows Google's [Valkey client best practices](https://docs.cloud
 
 ### 1.6 Contexts and Setup Failures
 
-* **`NewClient`'s `ctx` bounds setup only.** Credential discovery and the first Token Auth read stop when it is cancelled or its deadline passes, and after 15 seconds if it has no deadline; a `ctx` that has ended by then stops `NewClient` before it connects. Token refreshes never use it, because they run for the life of the client.
+* **`NewClient`'s `ctx` bounds setup only.** Setup has two steps: credential discovery (with Token Auth, the first token read), then connecting with its retries. Each step stops when `ctx` is cancelled or its deadline passes, and after 15 seconds at most: a later deadline doesn't extend either step. `ctx` is checked between connection attempts, so an attempt already under way isn't interrupted; it ends by rueidis's own timeouts (`Dialer.Timeout`, 5s by default), and `NewClient` can still return a client shortly after `ctx` ends. Token refreshes never use `ctx`, because they run for the life of the client.
+* **IAM backend errors are retried while connecting.** `ERR_IAM_EXHAUSTED` and `ERR_IAM_OTHER` during the connection handshake are retried with exponential backoff (250ms doubling, up to 10s between attempts); the final error keeps Memorystore's reply. Memorystore also answers an invalid username with `ERR_IAM_OTHER`, so for a username other than `"default"` (or none), `NewClient` gives up after 3 attempts that got `ERR_IAM_OTHER`, with an error that says to check the username (see 1.8). The same goes for credentials set on the `ClientOption`, such as the ones `ResolveClientOption` returns.
+* **Re-dials wait after IAM errors.** After Memorystore rejects a new connection with `ERR_IAM_*`, the next connections wait with the same backoff before dialing, so re-dials don't add to the load that caused the error. Connections dialed together, which are rejected together, count as one step of the backoff. This dial gate comes with `WithIAMOptions` or `WithDefaultIAM`, and stays in the option `ResolveClientOption` returns; credentials you set on the `ClientOption` yourself don't get it. It wraps `ClientOption.DialCtxFn`, and only applies after the client has connected once.
 * **Setup needs working credentials.** rueidis connects and authenticates while it builds the client, so missing ADC fails `NewClient` immediately, with the underlying error. Without ADC, pass a token source in `IAMAuthOptions.CustomTokenSource`. With Token Auth, `NewClient` reads the token once before connecting, so a missing secret or permission fails it right away.
 * **`InitAddress` is required.** `NewClient` and `ResolveClientOption` return an error without it.
 * **Credentials on the `ClientOption`** (`Password` or `AuthCredentialsFn`) are used as is; passing them together with `WithIAMOptions`, `WithDefaultIAM` or `WithTokenAuth` is an error. With one of those options, `ClientOption.Username` is the username it sends unless `IAMAuthOptions.Username` or `TokenAuthOptions.Username` sets one; if both are set, they must match.
 
 ### 1.7 Required Roles
 
-| Mechanism  | Role                                                                                  |
-| :--------- | :------------------------------------------------------------------------------------ |
-| IAM Auth   | `roles/memorystore.dbConnectionUser` (`memorystore.instances.connect`)                |
-| Token Auth | `roles/secretmanager.secretAccessor` on the token's secret, with `SecretVersion` only |
+| Mechanism     | Role                                                                                  |
+| :------------ | :------------------------------------------------------------------------------------ |
+| IAM Auth      | `roles/memorystore.dbConnectionUser` (`memorystore.instances.connect`)                |
+| Impersonation | `roles/iam.serviceAccountTokenCreator` on the impersonated account                    |
+| Token Auth    | `roles/secretmanager.secretAccessor` on the token's secret, with `SecretVersion` only |
 
-Grant it to the identity behind the access tokens: the ADC identity, or the identity of `IAMAuthOptions.CustomTokenSource` when you set one. With Token Auth the token itself is the credential, so connecting needs no Memorystore role; the Secret Manager role goes to the ADC identity.
+Grant `roles/memorystore.dbConnectionUser` to the identity behind the access tokens: the ADC identity, or the identity of `IAMAuthOptions.CustomTokenSource` when you set one. With `ImpersonateSA`, grant it to the impersonated account instead, and give the ADC identity `roles/iam.serviceAccountTokenCreator` on that account. With `Delegates`, the ADC identity needs that role on the first service account in the chain, each one on the next, and the last one on the impersonated account. The impersonated tokens come from the IAM Service Account Credentials API (`generateAccessToken`) over HTTPS, so the ADC identity needs the `cloud-platform` scope, which a Compute Engine VM must have as an access scope. With Token Auth the token itself is the credential, so connecting needs no Memorystore role; the Secret Manager role goes to the ADC identity.
 
-### 1.8 Testing
+### 1.8 IAM Username and ACL Policies
+
+Memorystore accepts the IAM username `"default"` or the IAM principal's email address; with `ImpersonateSA`, the principal is the impersonated account. `"default"` works with any principal, so rueidisgcp sends it unless you set `IAMAuthOptions.Username` or `ClientOption.Username`. Memorystore answers another username with `ERR_IAM_OTHER`, so `NewClient` gives up after 3 attempts that got it (see 1.6).
+
+With an ACL policy, Memorystore matches its rules to the IAM principal that authenticates; Google recommends principal emails as the rules' usernames, and a principal without a rule gets the `default` user's permissions. A rule must also allow what rueidis sends besides the application's commands: `client|tracking` on every new connection, unless `ClientOption.DisableCache` is set, and on cluster-mode instances `cluster|shards`, to read the topology. Without `client|tracking`, `NewClient` fails with an error that says so. Without `cluster|shards`, rueidis falls back to a single-node client when `InitAddress` has one address, and keys on other shards then fail with `MOVED`.
+
+### 1.9 Testing
 
 Run the unit tests with Go's race detector:
 
@@ -249,6 +297,8 @@ Programs for manual checks live in `examples/`, a separate Go module, so they ar
 | `live_e2e`         | Sends SET/GET traffic to an instance until stopped, across token rotations | ADC, network access to the instance, `MEMORYSTORE_TEST_DISCOVERY_ENDPOINT` set |
 | `token_e2e`        | The same with Token Auth, logging each token change and re-read error      | Network access to the instance, `MEMORYSTORE_TEST_DISCOVERY_ENDPOINT` and a token source set (see its package comment) |
 | `live_tls`         | Connects over TLS, optionally with IAM, PINGs every node and runs SET/GET   | Network access to an instance with in-transit encryption, and its server CA file |
+| `test_impersonation` | Fetches one token for the service account in `RUEIDIS_GCP_IMPERSONATE_SA` and prints its length and expiry | ADC with `roles/iam.serviceAccountTokenCreator` on that account                |
+| `iamprobe`         | Shows the `ERR_IAM_*` retries and the dial gate against a local fake server | Nothing                                                                          |
 
 ---
 

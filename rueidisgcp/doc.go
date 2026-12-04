@@ -24,6 +24,9 @@
 //   - WithReadYourWrites keeps the reads of a hash slot on the primary for a while after the
 //     client writes to it.
 //
+// NewClient also retries Memorystore's IAM backend errors (ERR_IAM_EXHAUSTED, ERR_IAM_OTHER)
+// while it connects, and after such an error makes new connections wait before dialing.
+//
 // ResolveClientOption returns the same rueidis.ClientOption without connecting, for
 // rueidis.NewClient or other rueidis modules such as rueidisotel.
 package rueidisgcp
