@@ -659,8 +659,8 @@ func parseSlots(slots RedisMessage, defaultAddr string) map[string]group {
 
 // parseShards - map redis shards for each redis nodes/addresses
 // defaultAddr is needed in case the node does not know its own IP
-// Shards that advertise slots without an online primary are reported in unresolved,
-// with their online replicas in replicaGroups.
+// Shards with advertised slots, online replicas, and no online primary are
+// reported in unresolved and replicaGroups.
 func parseShards(shards RedisMessage, defaultAddr string, tls bool) clusterTopology {
 	topology := clusterTopology{groups: make(map[string]group, len(shards.values()))}
 	for _, v := range shards.values() {
@@ -698,11 +698,9 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) clusterTopol
 		if m >= 0 {
 			g.nodes[0], g.nodes[m] = g.nodes[m], g.nodes[0]
 			topology.groups[g.nodes[0].Addr] = g
-		} else if len(g.slots) > 0 {
+		} else if len(g.slots) > 0 && len(g.nodes) > 0 {
 			topology.unresolved = append(topology.unresolved, g.slots...)
-			if len(g.nodes) > 0 {
-				topology.replicaGroups = append(topology.replicaGroups, g)
-			}
+			topology.replicaGroups = append(topology.replicaGroups, g)
 		}
 	}
 	return topology

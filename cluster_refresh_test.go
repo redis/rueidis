@@ -8,6 +8,58 @@ import (
 	"time"
 )
 
+func TestClusterNoOnlineNodeFailsFast(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	operations := map[string]func(*clusterClient) error{
+		"Do": func(c *clusterClient) error {
+			return c.Do(context.Background(), c.B().Set().Key("a").Value("1").Build()).Error()
+		},
+		"DoMulti": func(c *clusterClient) error {
+			return c.DoMulti(context.Background(), c.B().Set().Key("a").Value("1").Build())[0].Error()
+		},
+		"DoCache": func(c *clusterClient) error {
+			return c.DoCache(context.Background(), c.B().Get().Key("a").Cache(), time.Minute).Error()
+		},
+		"DoMultiCache": func(c *clusterClient) error {
+			return c.DoMultiCache(context.Background(), CT(c.B().Get().Key("a").Cache(), time.Minute))[0].Error()
+		},
+	}
+	for _, health := range []string{"fail", "loading"} {
+		t.Run(health, func(t *testing.T) {
+			for name, do := range operations {
+				t.Run(name, func(t *testing.T) {
+					f := &noPrimaryCluster{}
+					f.set(
+						testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.10", role: "master", health: "online", port: 7010}),
+						testShard([][2]int64{{8192, 16383}}, testShardNode{endpoint: "127.0.0.1", role: "master", health: health, port: 7001}),
+					)
+					c := f.client(t, ClientOption{ClusterOption: ClusterOption{PreferInitAddressRefresh: true}})
+					defer c.Close()
+					before := f.refresh.Load()
+					done := make(chan error, 1)
+					go func() { done <- do(c) }()
+					select {
+					case err := <-done:
+						if err != ErrNoSlot {
+							t.Fatalf("expected ErrNoSlot with no online node, got %v", err)
+						}
+					case <-time.After(time.Second):
+						c.Close()
+						<-done
+						t.Fatal("request without a deadline kept waiting for a shard with no online node")
+					}
+					if n := f.refresh.Load() - before; n != 1 {
+						t.Fatalf("expected one refresh before ErrNoSlot, got %d", n)
+					}
+					if f.sentTo("127.0.0.1:7001") != 0 || f.sentTo("127.0.0.10:7010") != 0 {
+						t.Fatal("sent a command without a route to its shard")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestClusterNoSlotRefreshShared(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	f := &noPrimaryCluster{}
