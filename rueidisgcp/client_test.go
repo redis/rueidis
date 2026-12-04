@@ -153,6 +153,46 @@ func TestResolveClientOption_CallerValuesWin(t *testing.T) {
 	}
 }
 
+// The three refresh defaults are set only if the caller set none of them, and other
+// ClusterOption fields don't affect this. Before, setting MaxMovedRedirections also
+// turned off the periodic refresh and the refresh through the discovery endpoint.
+func TestResolveClientOption_ClusterDefaultsWithOtherFields(t *testing.T) {
+	defaults := rueidis.ClusterOption{
+		ShardsRefreshInterval:    defaultShardsRefreshInterval,
+		PreferInitAddressRefresh: true,
+		PreferClusterShards:      true,
+	}
+	withMoved := defaults
+	withMoved.MaxMovedRedirections = 3
+	for _, tc := range []struct {
+		name   string
+		in     rueidis.ClusterOption
+		expect rueidis.ClusterOption
+	}{
+		{"nothing set", rueidis.ClusterOption{}, defaults},
+		{"MaxMovedRedirections set", rueidis.ClusterOption{MaxMovedRedirections: 3}, withMoved},
+		{"ShardsRefreshInterval set", rueidis.ClusterOption{ShardsRefreshInterval: time.Minute},
+			rueidis.ClusterOption{ShardsRefreshInterval: time.Minute}},
+		{"PreferInitAddressRefresh set", rueidis.ClusterOption{PreferInitAddressRefresh: true},
+			rueidis.ClusterOption{PreferInitAddressRefresh: true}},
+		{"PreferClusterShards and MaxMovedRedirections set", rueidis.ClusterOption{PreferClusterShards: true, MaxMovedRedirections: 3},
+			rueidis.ClusterOption{PreferClusterShards: true, MaxMovedRedirections: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt, err := ResolveClientOption(context.Background(), rueidis.ClientOption{
+				InitAddress:   []string{"10.0.0.15:6379"},
+				ClusterOption: tc.in,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opt.ClusterOption != tc.expect {
+				t.Errorf("ClusterOption = %+v, want %+v", opt.ClusterOption, tc.expect)
+			}
+		})
+	}
+}
+
 // Credentials set on the ClientOption are used as is; next to an IAM option they are an
 // error.
 func TestResolveClientOption_CallerCredentials(t *testing.T) {
