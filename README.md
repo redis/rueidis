@@ -535,9 +535,8 @@ Note that scaling the number of replicas on an existing shard (e.g. via ElastiCa
 neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
 the client never discovers the new replicas and continues reading the old shard.
 
-Cluster topology refreshes share a minimum interval per client: by default, 1ms per known node,
-with a 250ms minimum and a 1s maximum. `ClusterOption.MinRefreshInterval` overrides that interval;
-a negative value disables the limit. This also paces MOVED/ASK-triggered refreshes, connection-close
+Cluster topology refreshes share an internal minimum interval per client: 1ms per known node,
+with a 250ms minimum and a 1s maximum. This also paces MOVED/ASK-triggered refreshes, connection-close
 refreshes, and periodic ticks. A `ShardsRefreshInterval` below the minimum cannot refresh faster
 than that minimum. Initial topology discovery is immediate. A routing miss waits for a shared
 refresh, including its minimum interval, before trying the slot map again.

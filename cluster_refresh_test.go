@@ -179,7 +179,7 @@ func TestClusterNoSlotDeadlineDuringRefresh(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	f := &noPrimaryCluster{}
 	f.set(testShard([][2]int64{{0, 16383}}))
-	c := f.client(t, ClientOption{ClusterOption: ClusterOption{PreferInitAddressRefresh: true, MinRefreshInterval: -1}})
+	c := f.client(t, ClientOption{ClusterOption: ClusterOption{PreferInitAddressRefresh: true}})
 	defer c.Close()
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -190,7 +190,7 @@ func TestClusterNoSlotDeadlineDuringRefresh(t *testing.T) {
 		<-release
 		return respond(cmd)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
@@ -211,12 +211,12 @@ func TestClusterNoSlotDeadlineDuringRefresh(t *testing.T) {
 	}
 }
 
-func TestClusterNoSlotRefreshCustomInterval(t *testing.T) {
+func TestClusterNoSlotRefreshMinimumInterval(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	f := &noPrimaryCluster{}
 	f.set(testShard([][2]int64{{0, 16383}}))
 	c := f.client(t, ClientOption{DisableRetry: true, ClusterOption: ClusterOption{
-		PreferInitAddressRefresh: true, MinRefreshInterval: 400 * time.Millisecond,
+		PreferInitAddressRefresh: true,
 	}})
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -234,8 +234,8 @@ func TestClusterNoSlotRefreshCustomInterval(t *testing.T) {
 	if err := c.Do(ctx, c.B().Set().Key("a").Value("1").Build()).Error(); err != ErrNoSlot {
 		t.Fatalf("expected ErrNoSlot after one shared refresh, got %v", err)
 	}
-	if elapsed := (<-probe).Sub(previous); elapsed < 400*time.Millisecond {
-		t.Fatalf("configured 400ms interval was not respected: %v", elapsed)
+	if elapsed := (<-probe).Sub(previous); elapsed < 250*time.Millisecond {
+		t.Fatalf("minimum 250ms interval was not respected: %v", elapsed)
 	}
 }
 
@@ -268,7 +268,7 @@ func TestClusterCloseDiscardsInFlightRefresh(t *testing.T) {
 	c := f.client(t, ClientOption{
 		SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }, EnableReplicaAZInfo: true,
 		ReadNodeSelector: func(uint16, []NodeInfo) int { return 0 },
-		ClusterOption:    ClusterOption{PreferInitAddressRefresh: true, MinRefreshInterval: -1},
+		ClusterOption:    ClusterOption{PreferInitAddressRefresh: true},
 	})
 	defer c.Close()
 	started, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})

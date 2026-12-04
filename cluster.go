@@ -205,9 +205,6 @@ func (c *clusterClient) _lazyRefresh() error {
 }
 
 func (c *clusterClient) refreshInterval() time.Duration {
-	if interval := c.opt.ClusterOption.MinRefreshInterval; interval != 0 {
-		return max(interval, 0)
-	}
 	c.mu.RLock()
 	n := len(c.conns)
 	c.mu.RUnlock()
