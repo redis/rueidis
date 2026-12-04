@@ -336,3 +336,43 @@ func TestSingleFlightDelayDoHonorsDelay(t *testing.T) {
 		t.Fatalf("DelayDo never ran")
 	}
 }
+
+func TestSingleFlightNextReceivesCompletion(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	for _, delayed := range []bool{false, true} {
+		sg := call{}
+		want := errors.New("refresh failed")
+		waiters := make([]*flight, 32)
+		for i := range waiters {
+			waiters[i] = sg.next()
+		}
+		if delayed {
+			sg.DelayDo(0, func() error { return want })
+		} else {
+			sg.Do(context.Background(), func() error { return want })
+		}
+		for _, fl := range waiters {
+			select {
+			case <-fl.ch:
+				if fl.err != want {
+					t.Fatalf("expected shared refresh error %v, got %v", want, fl.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("subscriber missed refresh completion")
+			}
+		}
+	}
+}
+
+func TestSingleFlightExpeditePendingDelay(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	sg := call{}
+	fl := sg.next()
+	sg.DelayDo(time.Second, func() error { return nil })
+	sg.Expedite(0)
+	select {
+	case <-fl.ch:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("urgent refresh did not interrupt the pending delay")
+	}
+}

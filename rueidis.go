@@ -333,6 +333,13 @@ type ClusterOption struct {
 	// Cluster topology cache refresh happens always in the background after a successful scan.
 	ShardsRefreshInterval time.Duration
 
+	// MinRefreshInterval spaces topology refreshes from completion of the previous
+	// refresh, including failed refreshes and the first refresh after a routing miss.
+	// Zero uses 1ms per known node, with a 250ms minimum and a 1s maximum.
+	// A positive value overrides that interval; a negative value disables spacing.
+	// The initial topology discovery is not delayed.
+	MinRefreshInterval time.Duration
+
 	// MaxMovedRedirections is the maximum number of times to retry a command when receiving MOVED|ASK responses.
 	// If set to 0 (default), MOVED|ASK retries will continue until the context timeout.
 	// If set to a positive value, the client will return an error after that many MOVED|ASK redirects.

@@ -12763,13 +12763,13 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 					maxWait     time.Duration
 				}{
 					{name: "disabled with DisableRetry", opt: ClientOption{DisableRetry: true},
-						advert: noPrimary, want: ErrNoSlot, maxWait: noSlotRetryInterval},
-					{name: "unadvertised slot fails fast",
+						advert: noPrimary, want: ErrNoSlot, maxWait: time.Second},
+					{name: "unadvertised slot returns after one refresh",
 						advert: testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.2", role: "master", health: "online", port: 7002}),
-						want:   ErrNoSlot, maxWait: noSlotRetryInterval},
-					{name: "mixed advertised and unadvertised slots fail fast",
+						want:   ErrNoSlot, maxWait: time.Second},
+					{name: "mixed advertised and unadvertised slots return after one refresh",
 						advert: testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}),
-						want:   ErrNoSlot, maxWait: noSlotRetryInterval},
+						want:   ErrNoSlot, maxWait: time.Second},
 					{name: "ctx deadline ends the wait",
 						ctx:    func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, 350*time.Millisecond) },
 						advert: noPrimary, want: context.DeadlineExceeded, minWait: 350 * time.Millisecond, maxWait: time.Second},
@@ -12807,8 +12807,8 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 						if elapsed < tc.minWait || elapsed > tc.maxWait {
 							t.Fatalf("expected to wait between %v and %v, waited %v", tc.minWait, tc.maxWait, elapsed)
 						}
-						// One refresh per noSlotRetryInterval plus the first one, never a tight loop.
-						if limit := int32(elapsed/noSlotRetryInterval) + 1; f.refresh.Load()-before > limit {
+						// The default client-wide budget permits one refresh per 250ms.
+						if limit := int32(elapsed/(250*time.Millisecond)) + 1; f.refresh.Load()-before > limit {
 							t.Fatalf("expected at most %d refreshes, got %d", limit, f.refresh.Load()-before)
 						}
 						if f.sentTo(oldPrimary) != 0 || f.sentTo(newPrimary) != 0 {

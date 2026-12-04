@@ -516,6 +516,18 @@ Note that scaling the number of replicas on an existing shard (e.g. via ElastiCa
 neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
 the client never discovers the new replicas and continues reading the old shard.
 
+Cluster topology refreshes share a minimum interval per client: by default, 1ms per known node,
+with a 250ms minimum and a 1s maximum. `ClusterOption.MinRefreshInterval` overrides that interval;
+a negative value disables the limit. Initial topology discovery is immediate. A routing miss waits
+for a shared refresh, including its minimum interval, before trying the slot map again.
+
+If `CLUSTER SHARDS` still advertises a slot whose primary is missing, requests keep waiting for a
+route until their context is done or the client closes. `DisableRetry` ends this wait after the
+first refresh. Slots that remain unadvertised return `ErrNoSlot` after that refresh. A failed
+refresh returns its error. Waiting uses
+shared refresh completion notifications rather than a timer per request. Use a context deadline
+to limit the total wait; a context without one can wait until canceled or the client closes.
+
 ```golang
 // Connect to sentinels
 client, err := rueidis.NewClient(rueidis.ClientOption{
