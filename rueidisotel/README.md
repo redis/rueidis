@@ -23,6 +23,8 @@ result was served from the client-side memory) or `remote` (at least one result 
 the server, including results with errors). An empty `DoMultiCache` call, as well as
 plain `Do`/`DoMulti`/... calls, produce samples with no such attribute.
 
+`rueidisotel.WithHistogramOption` sets the bucket boundaries, in seconds, of both latency histograms: `rueidis_command_duration_seconds` and `rueidis_dial_latency`.
+
 ```golang
 package main
 
@@ -69,5 +71,7 @@ func main() {
 ```
 
 See [rueidishook](../rueidishook) if you want more customizations.
+
+To send these metrics to Cloud Monitoring and the traces to Cloud Trace, see [rueidisotelgcp](../rueidisotelgcp).
 
 Note: `rueidisotel.NewClient` is not supported on go1.18 and go1.19 builds. [Reference](https://github.com/redis/rueidis/issues/442#issuecomment-1886993707)
