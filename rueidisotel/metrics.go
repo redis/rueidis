@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ func MetricAttrs(attrs ...attribute.KeyValue) Option {
 		// Allocate slices once and use many times
 		o.addOpts = []metric.AddOption{mAttrs}
 		o.recordOpts = []metric.RecordOption{mAttrs}
+		o.metricAttrs = attrs
 	}
 }
 
@@ -147,6 +149,10 @@ func newClient(opts ...Option) (*otelclient, error) {
 	for _, opt := range opts {
 		opt(cli)
 	}
+	cli.cacheLocalOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
+		append(slices.Clone(cli.metricAttrs), cacheSource.String("local"))...))}
+	cli.cacheRemoteOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
+		append(slices.Clone(cli.metricAttrs), cacheSource.String("remote"))...))}
 	if cli.histogramOption.Buckets == nil {
 		cli.histogramOption.Buckets = defaultHistogramBuckets
 	}

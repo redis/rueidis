@@ -197,6 +197,8 @@ If the OpenTelemetry is enabled by the `rueidisotel.NewClient(option)`, then the
 - rueidis_do_cache_miss
 - rueidis_do_cache_hits
 
+In that case, `rueidis_command_duration_seconds` samples from `DoCache`/`DoMultiCache` are tagged with a `db.cache.source` attribute (`local` or `remote`) so you can tell which operations were executed against valkey and which were served from the client-side memory.
+
 ### MGET/JSON.MGET Client-Side Caching Helpers
 
 `rueidis.MGetCache` and `rueidis.JsonMGetCache` are handy helpers fetching multiple keys across different slots through the client-side caching.
