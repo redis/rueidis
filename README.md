@@ -18,6 +18,7 @@ A fast Golang Redis client that does auto pipelining and supports server-assiste
 - [Helpers for writing tests with rueidis mock](./mock)
 - [OpenTelemetry integration](./rueidisotel)
 - [Hooks and other integrations](./rueidishook)
+- [Google Cloud Memorystore integration with native IAM authentication](./rueidisgcp)
 - [Go-redis like API adapter](./rueidiscompat) by [@418Coffee](https://github.com/418Coffee)
 - [Go-redis redis_rate parity adapter](./rueidiscompatrate)
 - Pub/Sub, Sharded Pub/Sub, Streams
@@ -196,6 +197,8 @@ If the OpenTelemetry is enabled by the `rueidisotel.NewClient(option)`, then the
 - rueidis_do_cache_miss
 - rueidis_do_cache_hits
 
+In that case, `rueidis_command_duration_seconds` samples from `DoCache`/`DoMultiCache` are tagged with a `db.cache.source` attribute (`local` or `remote`) so you can tell which operations were executed against valkey and which were served from the client-side memory.
+
 ### MGET/JSON.MGET Client-Side Caching Helpers
 
 `rueidis.MGetCache` and `rueidis.JsonMGetCache` are handy helpers fetching multiple keys across different slots through the client-side caching.
@@ -246,7 +249,6 @@ Please refer to the full example at [rueidisaside](https://github.com/redis/ruei
 
 ### Disable Client-Side Caching
 
-Some Redis providers don't support client-side caching, ex. Google Cloud Memorystore.
 You can disable client-side caching by setting `ClientOption.DisableCache` to `true`.
 This will also fall back `client.DoCache()` and `client.DoMultiCache()` to `client.Do()` and `client.DoMulti()`.
 
@@ -604,8 +606,24 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
 })
 ```
 
+On Google Cloud, the `WithZoneAwareReads` option of [rueidisgcp](./rueidisgcp) detects the zone of the caller and sets these options for you.
+
 For deployments that only provide the availability zone via the INFO command (e.g. AWS ElastiCache for Valkey 7.2+), set the `AZFromInfo`
  option as well as `EnableReplicaAZInfo`.
+
+### Google Cloud Memorystore Integration for rueidis
+
+The [rueidisgcp](./rueidisgcp) sub-module connects to [Google Cloud Memorystore for Valkey](https://cloud.google.com/memorystore/docs/valkey/product-overview) with native IAM authentication: OAuth2 access tokens from Application Default Credentials, GKE Workload Identity or a service account key, rotated on live connections. Its Google Cloud dependencies stay inside the sub-module, so `rueidis` itself gains none.
+
+`rueidisgcp.NewClient` takes the same `rueidis.ClientOption` as `rueidis.NewClient`:
+
+```golang
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
+    InitAddress: []string{"10.0.0.15:6379"}, // discovery endpoint
+}, rueidisgcp.WithDefaultIAM())
+```
+
+See the [rueidisgcp README](./rueidisgcp/README.md) for custom IAM options, the defaults it fills in and the required IAM role.
 
 ## Arbitrary Command
 

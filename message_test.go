@@ -157,6 +157,34 @@ func TestIsRedisBusyGroup(t *testing.T) {
 	}
 }
 
+func TestIsRedisNoPerm(t *testing.T) {
+	for _, c := range []struct {
+		msg  string
+		want bool
+	}{
+		{msg: "NOPERM User default has no permissions to run the 'config|set' command", want: true},
+		{msg: "NOPERM this user has no permissions to run the 'bgsave' command", want: true},
+		{msg: "NOPERM No permissions to access a key", want: true},
+		{msg: "NOAUTH Authentication required.", want: false}, // shares the "NO" prefix
+		{msg: "ERR unknown command 'CONFIG', with args beginning with: 'SET'", want: false},
+		{msg: "BUSYGROUP Consumer Group name already exists", want: false},
+	} {
+		e := RedisError(strmsg('-', c.msg))
+		if got := e.IsNoPerm(); got != c.want {
+			t.Errorf("IsNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+		if got := IsRedisNoPerm(&e); got != c.want {
+			t.Errorf("IsRedisNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+	}
+	noPerm := RedisError(strmsg('-', "NOPERM User default has no permissions to run the 'save' command"))
+	for _, err := range []error{nil, Nil, errors.New("NOPERM"), wrapped{msg: "wrapped", err: &noPerm}} {
+		if IsRedisNoPerm(err) {
+			t.Errorf("IsRedisNoPerm(%v) = true, want false", err)
+		}
+	}
+}
+
 //gocyclo:ignore
 func TestRedisResult(t *testing.T) {
 	//Add erroneous type
@@ -2758,5 +2786,14 @@ func TestXRangeSlice_OrderAndDuplicates(t *testing.T) {
 
 	if !reflect.DeepEqual(newStyleAsMap, oldStyleMap) {
 		t.Errorf("Map conversion doesn't match expected behavior. Got %v, want %v", newStyleAsMap, oldStyleMap)
+	}
+}
+
+func TestCacheMarshalAllocs(t *testing.T) {
+	m := RedisMessage{typ: typeArray}
+	m.setValues([]RedisMessage{strmsg(typeBlobString, "a"), {typ: typeInteger, intlen: 1}})
+	buf := make([]byte, 0, m.CacheSize())
+	if n := testing.AllocsPerRun(100, func() { m.CacheMarshal(buf) }); n != 0 {
+		t.Fatalf("CacheMarshal allocated %v times with a large enough buffer", n)
 	}
 }
