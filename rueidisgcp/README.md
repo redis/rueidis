@@ -22,6 +22,7 @@
 * **Refresh failure tolerance:** if a refresh fails, live connections keep the last valid token, and `OnCredentialError` reports the error.
 * **Bounded setup and token fetches:** `ctx` bounds setup, and every token fetch is capped by `FetchTimeout`.
 * **Memorystore defaults:** retry backoff with jitter, regular cluster topology refresh through the discovery endpoint, and reads sent to the reader endpoint. Timeouts stay rueidis's.
+* **Memorystore's command limits:** Memorystore blocks the commands that change the server configuration, persistence or lifecycle, and answers them with `NOPERM`, which `rueidis.IsRedisNoPerm` recognizes. A `ClientOption.SelectDB` the instance doesn't have fails `NewClient` with an error that says why.
 * **Works with other rueidis modules:** `rueidislock`, `rueidislimiter`, `rueidisaside` and `rueidisotel`.
 * **No new dependencies for rueidis:** the Google Cloud dependencies stay in this sub-module.
 
@@ -174,7 +175,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
 })
 ```
 
-This skips the Memorystore defaults; `rueidisgcp.ResolveClientOption` returns a `rueidis.ClientOption` with the defaults, the credentials and, with an IAM option, the dial gate (see 1.6). A client built from it skips `NewClient`'s retries while connecting and its `CLIENT TRACKING` hint. `provider.Token(ctx)` returns the current access token, for example to check that ADC works.
+This skips the Memorystore defaults; `rueidisgcp.ResolveClientOption` returns a `rueidis.ClientOption` with the defaults, the credentials and, with an IAM option, the dial gate (see 1.6). A client built from it skips `NewClient`'s retries while connecting, its `CLIENT TRACKING` hint, and its `SelectDB` hint (see 1.9). `provider.Token(ctx)` returns the current access token, for example to check that ADC works.
 
 #### Use with Other rueidis Modules
 
@@ -261,6 +262,7 @@ Each of these follows Google's [Valkey client best practices](https://docs.cloud
 * **Setup needs working credentials.** rueidis connects and authenticates while it builds the client, so missing ADC fails `NewClient` immediately, with the underlying error. Without ADC, pass a token source in `IAMAuthOptions.CustomTokenSource`. With Token Auth, `NewClient` reads the token once before connecting, so a missing secret or permission fails it right away.
 * **`InitAddress` is required.** `NewClient` and `ResolveClientOption` return an error without it.
 * **Credentials on the `ClientOption`** (`Password` or `AuthCredentialsFn`) are used as is; passing them together with `WithIAMOptions`, `WithDefaultIAM` or `WithTokenAuth` is an error. With one of those options, `ClientOption.Username` is the username it sends unless `IAMAuthOptions.Username` or `TokenAuthOptions.Username` sets one; if both are set, they must match.
+* **`ClientOption.SelectDB` must be a database the instance has.** Otherwise `NewClient` fails with an error that says how an instance gets its databases; see 1.9.
 
 ### 1.7 Required Roles
 
@@ -278,7 +280,37 @@ Memorystore accepts the IAM username `"default"` or the IAM principal's email ad
 
 With an ACL policy, Memorystore matches its rules to the IAM principal that authenticates; Google recommends principal emails as the rules' usernames, and a principal without a rule gets the `default` user's permissions. A rule must also allow what rueidis sends besides the application's commands: `client|tracking` on every new connection, unless `ClientOption.DisableCache` is set, and on cluster-mode instances `cluster|shards`, to read the topology. Without `client|tracking`, `NewClient` fails with an error that says so. Without `cluster|shards`, rueidis falls back to a single-node client when `InitAddress` has one address, and keys on other shards then fail with `MOVED`.
 
-### 1.9 Testing
+### 1.9 Command Compatibility
+
+Memorystore for Valkey blocks the commands that change the server configuration, persistence or lifecycle, and answers them with a `NOPERM` error ([Supported and blocked commands](https://docs.cloud.google.com/memorystore/docs/valkey/supported-commands#blocked-commands)). rueidis and rueidisgcp don't send these commands on their own; they reach Memorystore only when your code sends them, for example through `client.B().ConfigSet()` or the `ConfigSet` and `BgSave` methods of `rueidiscompat`. rueidisgcp doesn't stop them before they are sent. The one exception is `ClientOption.ClientNoEvict`: with it, rueidis sends `CLIENT NO-EVICT ON` on every new connection, which Memorystore also blocks, so `NewClient` fails with `NOPERM`. Leave `ClientNoEvict` unset on Memorystore.
+
+| Area                      | Blocked (`NOPERM`)                                                                           | Instead                                                                                                                                                                                                                      |
+| :------------------------ | :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Engine configuration      | `CONFIG GET`, `CONFIG SET`, `CONFIG REWRITE`, `CONFIG RESETSTAT`; only `CONFIG HELP` works | `gcloud memorystore instances create --engine-configs`, then `gcloud memorystore instances update --update-engine-configs` ([Configure an instance](https://docs.cloud.google.com/memorystore/docs/valkey/configure-instances)) |
+| Persistence and lifecycle | `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`                                     | RDB or AOF persistence ([Persistence overview](https://docs.cloud.google.com/memorystore/docs/valkey/persistence-overview)), and automated or on-demand backups ([About backups](https://docs.cloud.google.com/memorystore/docs/valkey/backups)) |
+
+Google's list also includes `MOVE` and `SWAPDB`, but Memorystore doesn't refuse them with `NOPERM`. A Cluster Mode Disabled instance runs both (checked on Valkey 9.1, maintenance version `MEMORYSTORE_20261008_00_00`). On a Cluster Mode Enabled instance with one database, the Valkey server refuses them itself, with other errors such as `MOVE is not allowed in cluster mode` and `SWAPDB is not allowed in cluster mode`, so `rueidis.IsRedisNoPerm` is false for them. `SELECT` is supported; see `SelectDB` below.
+
+`rueidis.IsRedisNoPerm` tells a `NOPERM` reply from other errors:
+
+```go
+err := client.Do(ctx, client.B().ConfigSet().ParameterValue().
+	ParameterValue("notify-keyspace-events", "Ex").Build()).Error()
+if rueidis.IsRedisNoPerm(err) {
+	// Blocked by Memorystore: set notify-keyspace-events with --update-engine-configs instead.
+}
+```
+
+`NOPERM` is also the reply when an [ACL policy](https://docs.cloud.google.com/memorystore/docs/valkey/use-acl-policies) doesn't allow a command or key, so it doesn't always mean a blocked command.
+
+**`SelectDB`.** rueidis sends `SELECT` on every new connection when `ClientOption.SelectDB` is not 0 (a `/3` path or `?db=3` in a URL given to `rueidis.ParseURL` sets it too). An instance's number of databases is set when it is created ([Supported instance configurations](https://docs.cloud.google.com/memorystore/docs/valkey/supported-instance-configurations#modifiable_configuration_parameters)):
+
+* Cluster Mode Disabled: `databases`, 16 by default, up to 100.
+* Cluster Mode Enabled: `cluster-databases`, Valkey 9.0 and later, 1 by default, up to 100. Before 9.0, only database 0.
+
+rueidisgcp can't tell which kind of instance it reaches before connecting, so it leaves `SelectDB` to the instance. With a database the instance doesn't have, `NewClient` fails with `rueidisgcp: the instance has no database 3 (ClientOption.SelectDB); …`, followed by the instance's reply: `SELECT is not allowed in cluster mode` (Cluster Mode Enabled before Valkey 9.0) or `DB index is out of range`. A client built from `ResolveClientOption` fails with the instance's reply alone.
+
+### 1.10 Testing
 
 Run the unit tests with Go's race detector:
 

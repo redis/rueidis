@@ -43,6 +43,14 @@ func IsRedisBusyGroup(err error) bool {
 	return false
 }
 
+// IsRedisNoPerm checks if it is a redis NOPERM message.
+func IsRedisNoPerm(err error) bool {
+	if ret, yes := IsRedisErr(err); yes {
+		return ret.IsNoPerm()
+	}
+	return false
+}
+
 // IsRedisErr is a handy method to check if the error is a redis ERR response.
 func IsRedisErr(err error) (ret *RedisError, ok bool) {
 	ret, ok = err.(*RedisError)
@@ -128,6 +136,13 @@ func (r *RedisError) IsNoScript() bool {
 // IsBusyGroup checks if it is a redis BUSYGROUP message.
 func (r *RedisError) IsBusyGroup() bool {
 	return strings.HasPrefix(r.string(), "BUSYGROUP")
+}
+
+// IsNoPerm checks if it is a redis NOPERM message: the ACL user may not run the command, or
+// access one of its keys or channels. Managed services such as Memorystore for Valkey also
+// reply with it to the commands they block, such as CONFIG SET or BGSAVE.
+func (r *RedisError) IsNoPerm() bool {
+	return strings.HasPrefix(r.string(), "NOPERM")
 }
 
 // NewResult returns a RedisResult with the provided RedisMessage and error. This is mostly useful for implementing

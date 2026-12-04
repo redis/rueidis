@@ -73,12 +73,20 @@ var errNoEndpoint = errors.New("rueidisgcp: no endpoint: set ClientOption.InitAd
 // connects to the primary endpoint, and switches to the reader endpoint once it accepts
 // connections. With WithReadYourWrites, reads of a hash slot the client has just written to go
 // to the primary.
+//
+// rueidis selects ClientOption.SelectDB on every new connection. When the instance has no
+// such database, the error says how an instance gets its databases, and wraps the instance's
+// reply: use errors.As, not rueidis.IsRedisErr, to get the *rueidis.RedisError.
 func NewClient(ctx context.Context, option rueidis.ClientOption, opts ...Option) (rueidis.Client, error) {
 	opt, err := ResolveClientOption(ctx, option, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return connectWithRetries(ctx, opt, newConfig(opts).readYourWritesWindow)
+	client, err := connectWithRetries(ctx, opt, newConfig(opts).readYourWritesWindow)
+	if err != nil {
+		return nil, explainSelectDB(err, opt.SelectDB)
+	}
+	return client, nil
 }
 
 // ResolveClientOption returns the rueidis.ClientOption NewClient would connect with, without
@@ -87,7 +95,8 @@ func NewClient(ctx context.Context, option rueidis.ClientOption, opts ...Option)
 //
 // The option keeps the credentials, the defaults and the dial gate of WithIAMOptions.
 // Building the client that way skips NewClient's connect-time handling: the retries of
-// Memorystore IAM backend errors during the handshake, and the CLIENT TRACKING hint.
+// Memorystore IAM backend errors during the handshake, the CLIENT TRACKING hint, and the
+// SelectDB hint.
 func ResolveClientOption(ctx context.Context, option rueidis.ClientOption, opts ...Option) (rueidis.ClientOption, error) {
 	cfg := newConfig(opts)
 	if len(option.InitAddress) == 0 {
