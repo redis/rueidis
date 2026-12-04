@@ -257,7 +257,9 @@ type ClientOption struct {
 	ShuffleInit bool
 	// ClientNoTouch controls whether commands alter LRU/LFU stats
 	ClientNoTouch bool
-	// DisableRetry disables retrying read-only commands under network errors
+	// DisableRetry disables retrying read-only commands under network errors and waiting
+	// for an online primary when CLUSTER SHARDS still advertises the requested slots.
+	// By default, that wait ends when a primary appears, ctx is done, or the client closes.
 	DisableRetry bool
 	// DisableCache falls back Client.DoCache/Client.DoMultiCache to Client.Do/Client.DoMulti
 	DisableCache bool
@@ -347,15 +349,6 @@ type ClusterOption struct {
 	// Enable this ONLY if your engine's CLUSTER SHARDS is fixed: Valkey >= 7.2.6 or Redis >= 8.0.
 	// Do NOT enable it on Redis 7.x: its CLUSTER SHARDS returns wrong topology after a failover.
 	PreferClusterShards bool
-
-	// MaxNoSlotWait is how long a command waits for a primary when CLUSTER SHARDS still advertises
-	// its slot but the shard has no online primary, as during a failover. While waiting, the client
-	// refreshes the topology every 100ms; the command is sent only once a primary is found, so it
-	// never runs twice. The wait also ends at the ctx deadline, and then ErrNoSlot is returned.
-	// A batch waits as long as any of its slots does. Slots not advertised by any shard fail with
-	// ErrNoSlot immediately. Requires CLUSTER SHARDS (see PreferClusterShards) and retries enabled.
-	// The default 0 disables the wait.
-	MaxNoSlotWait time.Duration
 }
 
 // StandaloneOption is the options for the standalone client.

@@ -12614,7 +12614,7 @@ func testShard(slotRanges [][2]int64, nodes ...testShardNode) RedisMessage {
 type noPrimaryCluster struct {
 	shards  atomic.Pointer[RedisResult]
 	refresh atomic.Int32 // topology refreshes
-	sent    sync.Map // addr -> *atomic.Int32 of non-topology commands
+	sent    sync.Map     // addr -> *atomic.Int32 of non-topology commands
 }
 
 func (f *noPrimaryCluster) set(shards ...RedisMessage) {
@@ -12654,6 +12654,14 @@ func (f *noPrimaryCluster) client(t *testing.T, opt ClientOption) *clusterClient
 				count(dst, 1)
 				return NewResult(strmsg('+', dst), nil)
 			},
+			DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+				count(dst, len(multi))
+				resps := make([]RedisResult, len(multi))
+				for i := range resps {
+					resps[i] = NewResult(strmsg('+', dst), nil)
+				}
+				return &redisresults{s: resps}
+			},
 			DoMultiFn: func(multi ...Completed) *redisresults {
 				count(dst, len(multi))
 				resps := make([]RedisResult, len(multi))
@@ -12692,8 +12700,8 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 
 	t.Run("reads go to the online replica", func(t *testing.T) {
 		for name, opt := range map[string]ClientOption{
-			"ReplicaSelector":  {SendToReplicas: readOnly},
-			"ReadNodeSelector": {SendToReplicas: readOnly, ReadNodeSelector: func(uint16, []NodeInfo) int { return 0 }},
+			"ReplicaSelector":  {SendToReplicas: readOnly, DisableRetry: true},
+			"ReadNodeSelector": {SendToReplicas: readOnly, DisableRetry: true, ReadNodeSelector: func(uint16, []NodeInfo) int { return 0 }},
 		} {
 			t.Run(name, func(t *testing.T) {
 				f := &noPrimaryCluster{}
@@ -12712,84 +12720,123 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 		}
 	})
 
-	t.Run("waits are bounded", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			opt     ClientOption
-			ctx     func() (context.Context, context.CancelFunc)
-			advert  RedisMessage
-			want    error
-			minWait time.Duration
-			maxWait time.Duration
-		}{
-			{name: "disabled by default", advert: noPrimary, want: ErrNoSlot, maxWait: noSlotRetryInterval},
-			{name: "disabled with DisableRetry", opt: ClientOption{DisableRetry: true, ClusterOption: ClusterOption{MaxNoSlotWait: time.Second}},
-				advert: noPrimary, want: ErrNoSlot, maxWait: noSlotRetryInterval},
-			{name: "unadvertised slot fails fast", opt: ClientOption{ClusterOption: ClusterOption{MaxNoSlotWait: time.Second}},
-				advert: testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.2", role: "master", health: "online", port: 7002}),
-				want:   ErrNoSlot, maxWait: noSlotRetryInterval},
-			{name: "MaxNoSlotWait expires", opt: ClientOption{ClusterOption: ClusterOption{MaxNoSlotWait: 350 * time.Millisecond}},
-				advert: noPrimary, want: ErrNoSlot, minWait: 250 * time.Millisecond, maxWait: time.Second},
-			{name: "ctx deadline ends the wait", opt: ClientOption{ClusterOption: ClusterOption{MaxNoSlotWait: time.Minute}},
-				ctx:    func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, 350*time.Millisecond) },
-				advert: noPrimary, want: ErrNoSlot, minWait: 250 * time.Millisecond, maxWait: time.Second},
-			{name: "ctx cancel ends the wait", opt: ClientOption{ClusterOption: ClusterOption{MaxNoSlotWait: time.Minute}},
-				ctx: func() (context.Context, context.CancelFunc) {
-					cctx, cancel := context.WithCancel(ctx)
-					time.AfterFunc(150*time.Millisecond, cancel)
-					return cctx, cancel
-				},
-				advert: noPrimary, want: context.Canceled, minWait: 100 * time.Millisecond, maxWait: time.Second},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				f := &noPrimaryCluster{}
-				f.set(tc.advert)
-				c := f.client(t, tc.opt)
-				cctx, cancel := context.WithCancel(ctx)
-				if tc.ctx != nil {
-					cctx, cancel = tc.ctx()
+	operations := map[string]struct {
+		do   func(context.Context, *clusterClient) error
+		sent int32
+	}{
+		"Do": {do: func(ctx context.Context, c *clusterClient) error {
+			return c.Do(ctx, c.B().Set().Key("a").Value("1").Build()).Error()
+		}, sent: 1},
+		"DoMulti": {do: func(ctx context.Context, c *clusterClient) error {
+			for _, r := range c.DoMulti(ctx, c.B().Set().Key("a").Value("1").Build(), c.B().Set().Key("b").Value("1").Build()) {
+				if err := r.Error(); err != nil {
+					return err
 				}
-				defer cancel()
-				before := f.refresh.Load()
-				start := time.Now()
-				err := c.Do(cctx, c.B().Set().Key("a").Value("1").Build()).Error()
-				elapsed := time.Since(start)
-				if err != tc.want {
-					t.Fatalf("expected %v, got %v", tc.want, err)
+			}
+			return nil
+		}, sent: 2},
+		"DoCache": {do: func(ctx context.Context, c *clusterClient) error {
+			return c.DoCache(ctx, c.B().Get().Key("a").Cache(), time.Minute).Error()
+		}, sent: 1},
+		"DoMultiCache": {do: func(ctx context.Context, c *clusterClient) error {
+			for _, r := range c.DoMultiCache(ctx,
+				CT(c.B().Get().Key("a").Cache(), time.Minute), CT(c.B().Get().Key("b").Cache(), time.Minute)) {
+				if err := r.Error(); err != nil {
+					return err
 				}
-				if elapsed < tc.minWait || elapsed > tc.maxWait {
-					t.Fatalf("expected to wait between %v and %v, waited %v", tc.minWait, tc.maxWait, elapsed)
-				}
-				// one refresh per noSlotRetryInterval plus the first one, never a tight loop
-				if limit := int32(elapsed/noSlotRetryInterval) + 1; f.refresh.Load()-before > limit {
-					t.Fatalf("expected at most %d refreshes, got %d", limit, f.refresh.Load()-before)
-				}
-				if n := f.sentTo(newPrimary); n != 0 {
-					t.Fatalf("expected nothing sent, got %d commands", n)
+			}
+			return nil
+		}, sent: 2},
+	}
+
+	t.Run("waits end without sending commands", func(t *testing.T) {
+		for name, op := range operations {
+			t.Run(name, func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					opt         ClientOption
+					ctx         func() (context.Context, context.CancelFunc)
+					advert      RedisMessage
+					closeClient bool
+					want        error
+					minWait     time.Duration
+					maxWait     time.Duration
+				}{
+					{name: "disabled with DisableRetry", opt: ClientOption{DisableRetry: true},
+						advert: noPrimary, want: ErrNoSlot, maxWait: noSlotRetryInterval},
+					{name: "unadvertised slot fails fast",
+						advert: testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.2", role: "master", health: "online", port: 7002}),
+						want:   ErrNoSlot, maxWait: noSlotRetryInterval},
+					{name: "mixed advertised and unadvertised slots fail fast",
+						advert: testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}),
+						want:   ErrNoSlot, maxWait: noSlotRetryInterval},
+					{name: "ctx deadline ends the wait",
+						ctx:    func() (context.Context, context.CancelFunc) { return context.WithTimeout(ctx, 350*time.Millisecond) },
+						advert: noPrimary, want: context.DeadlineExceeded, minWait: 350 * time.Millisecond, maxWait: time.Second},
+					{name: "ctx cancel ends the wait",
+						ctx: func() (context.Context, context.CancelFunc) {
+							cctx, cancel := context.WithCancel(ctx)
+							time.AfterFunc(150*time.Millisecond, cancel)
+							return cctx, cancel
+						},
+						advert: noPrimary, want: context.Canceled, minWait: 100 * time.Millisecond, maxWait: time.Second},
+					{name: "client close ends the wait", closeClient: true,
+						advert: noPrimary, want: ErrClosing, minWait: 100 * time.Millisecond, maxWait: time.Second},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						f := &noPrimaryCluster{}
+						f.set(tc.advert)
+						c := f.client(t, tc.opt)
+						cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+						if tc.ctx != nil {
+							cancel()
+							cctx, cancel = tc.ctx()
+						}
+						defer cancel()
+						if tc.closeClient {
+							timer := time.AfterFunc(150*time.Millisecond, c.Close)
+							defer timer.Stop()
+						}
+						before := f.refresh.Load()
+						start := time.Now()
+						err := op.do(cctx, c)
+						elapsed := time.Since(start)
+						if err != tc.want {
+							t.Fatalf("expected %v, got %v", tc.want, err)
+						}
+						if elapsed < tc.minWait || elapsed > tc.maxWait {
+							t.Fatalf("expected to wait between %v and %v, waited %v", tc.minWait, tc.maxWait, elapsed)
+						}
+						// One refresh per noSlotRetryInterval plus the first one, never a tight loop.
+						if limit := int32(elapsed/noSlotRetryInterval) + 1; f.refresh.Load()-before > limit {
+							t.Fatalf("expected at most %d refreshes, got %d", limit, f.refresh.Load()-before)
+						}
+						if f.sentTo(oldPrimary) != 0 || f.sentTo(newPrimary) != 0 {
+							t.Fatalf("expected nothing sent, got old=%d new=%d", f.sentTo(oldPrimary), f.sentTo(newPrimary))
+						}
+					})
 				}
 			})
 		}
 	})
 
 	t.Run("commands are sent once the primary appears", func(t *testing.T) {
-		opt := ClientOption{ClusterOption: ClusterOption{MaxNoSlotWait: 5 * time.Second}}
-		for name, do := range map[string]func(c *clusterClient) error{
-			"Do": func(c *clusterClient) error { return c.Do(ctx, c.B().Set().Key("a").Value("1").Build()).Error() },
-			"DoMulti": func(c *clusterClient) error {
-				return c.DoMulti(ctx, c.B().Set().Key("a").Value("1").Build(), c.B().Set().Key("b").Value("1").Build())[0].Error()
-			},
-			"DoCache": func(c *clusterClient) error { return c.DoCache(ctx, c.B().Get().Key("a").Cache(), time.Minute).Error() },
-		} {
+		for name, op := range operations {
 			t.Run(name, func(t *testing.T) {
 				f := &noPrimaryCluster{}
-				f.set(noPrimary)
-				c := f.client(t, opt)
-				time.AfterFunc(250*time.Millisecond, func() { f.set(promoted) })
-				if err := do(c); err != nil {
+				// The two keys are in separate ranges advertised by the same masterless shard.
+				f.set(testShard([][2]int64{{0, 8191}, {12000, 16383}},
+					testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}))
+				c := f.client(t, ClientOption{})
+				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				timer := time.AfterFunc(250*time.Millisecond, func() { f.set(promoted) })
+				defer timer.Stop()
+				if err := op.do(cctx, c); err != nil {
 					t.Fatalf("expected success after promotion, got %v", err)
 				}
-				if f.sentTo(oldPrimary) != 0 || f.sentTo(newPrimary) == 0 {
-					t.Fatalf("expected commands only on the new primary, got old=%d new=%d", f.sentTo(oldPrimary), f.sentTo(newPrimary))
+				if f.sentTo(oldPrimary) != 0 || f.sentTo(newPrimary) != op.sent {
+					t.Fatalf("expected %d commands only on the new primary, got old=%d new=%d", op.sent, f.sentTo(oldPrimary), f.sentTo(newPrimary))
 				}
 			})
 		}
