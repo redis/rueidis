@@ -19,6 +19,7 @@ A fast Golang Redis client that does auto pipelining and supports server-assiste
 - [OpenTelemetry integration](./rueidisotel)
 - [Hooks and other integrations](./rueidishook)
 - [Google Cloud Memorystore integration with native IAM authentication](./rueidisgcp)
+- [Microsoft Entra authentication for Azure Managed Redis](./rueidisentra)
 - [Go-redis like API adapter](./rueidiscompat) by [@418Coffee](https://github.com/418Coffee)
 - [Go-redis redis_rate parity adapter](./rueidiscompatrate)
 - Pub/Sub, Sharded Pub/Sub, Streams
