@@ -133,11 +133,24 @@ func NewClient(clientOption rueidis.ClientOption, opts ...Option) (rueidis.Clien
 
 	clientOption.DialCtxFn = trackDialing(metrics, dialTracer{Tracer: oclient.tracer, tAttrs: oclient.tAttrs}, clientOption.DialCtxFn)
 
+	var cacheStats *rueidis.CacheStats
+	if oclient.cacheMetrics && !clientOption.DisableCache && clientOption.NewCacheStoreFn == nil {
+		cacheStats = &rueidis.CacheStats{}
+		clientOption.CacheStats = cacheStats
+	}
+
 	cli, err := rueidis.NewClient(clientOption)
 	if err != nil {
 		return nil, err
 	}
 	oclient.client = cli
+	if cacheStats != nil {
+		oclient.cacheRegistration, err = oclient.registerCacheMetrics(cacheStats)
+		if err != nil {
+			cli.Close()
+			return nil, err
+		}
+	}
 
 	return oclient, nil
 }

@@ -111,6 +111,9 @@ type ClientOption struct {
 	// NewCacheStoreFn allows a custom client side caching store for each connection
 	NewCacheStoreFn NewCacheStoreFn
 
+	// CacheStats collects approximate size and capacity for the built-in client-side caches.
+	CacheStats *CacheStats
+
 	// OnInvalidations is a callback function in case of client-side caching invalidation received.
 	// Note that this function must be fast; otherwise other redis messages will be blocked.
 	OnInvalidations func([]RedisMessage)
