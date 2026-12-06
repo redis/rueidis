@@ -437,17 +437,38 @@ directly without allocating them to the memory. They work by first sending comma
 then directly copying the response values to the given `io.Writer`, and finally recycling the connection.
 
 ```go
-s := client.DoMultiStream(ctx, client.B().Get().Key("a{slot1}").Build(), client.B().Get().Key("b{slot1}").Build())
-for s.HasNext() {
-    n, err := s.WriteTo(io.Discard)
-    if rueidis.IsRedisNil(err) {
-        // ...
+type drainingWriter struct {
+    io.Writer
+    err error
+}
+
+func (w *drainingWriter) Write(p []byte) (int, error) {
+    if w.err == nil {
+        n, err := w.Writer.Write(p)
+        if err == nil && n != len(p) {
+            err = io.ErrShortWrite
+        }
+        w.err = err
     }
+    return len(p), nil // Keep consuming Redis replies after a write failure.
+}
+
+func streamValues(ctx context.Context, client rueidis.Client, a, b string, dst io.Writer) error {
+    s := client.DoMultiStream(ctx, client.B().Get().Key(a).Build(), client.B().Get().Key(b).Build())
+    if err := s.Error(); err != nil {
+        return err
+    }
+    w := &drainingWriter{Writer: dst}
+    for s.HasNext() {
+        if _, err := s.WriteTo(w); err != nil && !rueidis.IsRedisNil(err) && w.err == nil {
+            w.err = err
+        }
+    }
+    return w.err
 }
 ```
 
-Note that these two methods will occupy connections until all responses are written to the given `io.Writer`.
-This can take a long time and hurt performance. Use the normal `Do()` and `DoMulti()` instead unless you want to avoid allocating memory for a large redis response.
+Use keys in the same cluster slot, for example `a{slot1}` and `b{slot1}`. The example skips missing keys and returns the first other error. Drain replies while `HasNext()` is true to release the pooled connection; a network or protocol error may close it instead.
 
 Also note that these two methods only work with `string`, `integer`, and `float` redis responses. And `DoMultiStream` currently
 does not support pipelining keys across multiple slots when connecting to a redis cluster.
