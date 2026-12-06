@@ -6318,11 +6318,11 @@ func TestGetClusterSlotsPreferShards(t *testing.T) {
 		wantCmd      string
 		wantShards   bool
 	}{
-		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true},  // >= 8 always shards
-		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false},  // default keeps 7.x on slots
-		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},   // opt-in enables shards on 7
-		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // floor: no shards below 7
-		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},   // RESP2 fallback stays slots
+		{version: 8, preferShards: false, wantCmd: "CLUSTER SHARDS", wantShards: true}, // >= 8 always shards
+		{version: 7, preferShards: false, wantCmd: "CLUSTER SLOTS", wantShards: false}, // default keeps 7.x on slots
+		{version: 7, preferShards: true, wantCmd: "CLUSTER SHARDS", wantShards: true},  // opt-in enables shards on 7
+		{version: 6, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // floor: no shards below 7
+		{version: 5, preferShards: true, wantCmd: "CLUSTER SLOTS", wantShards: false},  // RESP2 fallback stays slots
 	} {
 		t.Run(fmt.Sprintf("v%d_prefer%v", tc.version, tc.preferShards), func(t *testing.T) {
 			var got string
@@ -12807,8 +12807,7 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 						if elapsed < tc.minWait || elapsed > tc.maxWait {
 							t.Fatalf("expected to wait between %v and %v, waited %v", tc.minWait, tc.maxWait, elapsed)
 						}
-						// The default client-wide budget permits one refresh per 250ms.
-						if limit := int32(elapsed/(250*time.Millisecond)) + 1; f.refresh.Load()-before > limit {
+						if limit := int32(elapsed/noSlotRetryInterval) + 1; f.refresh.Load()-before > limit {
 							t.Fatalf("expected at most %d refreshes, got %d", limit, f.refresh.Load()-before)
 						}
 						if f.sentTo(oldPrimary) != 0 || f.sentTo(newPrimary) != 0 {
@@ -12841,4 +12840,159 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestClusterNoOnlineNodeFailsFast(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	operations := map[string]func(*clusterClient) error{
+		"Do": func(c *clusterClient) error {
+			return c.Do(context.Background(), c.B().Set().Key("a").Value("1").Build()).Error()
+		},
+		"DoMulti": func(c *clusterClient) error {
+			return c.DoMulti(context.Background(), c.B().Set().Key("a").Value("1").Build())[0].Error()
+		},
+		"DoCache": func(c *clusterClient) error {
+			return c.DoCache(context.Background(), c.B().Get().Key("a").Cache(), time.Minute).Error()
+		},
+		"DoMultiCache": func(c *clusterClient) error {
+			return c.DoMultiCache(context.Background(), CT(c.B().Get().Key("a").Cache(), time.Minute))[0].Error()
+		},
+	}
+	for _, health := range []string{"fail", "loading"} {
+		t.Run(health, func(t *testing.T) {
+			for name, do := range operations {
+				t.Run(name, func(t *testing.T) {
+					f := &noPrimaryCluster{}
+					f.set(
+						testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.10", role: "master", health: "online", port: 7010}),
+						testShard([][2]int64{{8192, 16383}}, testShardNode{endpoint: "127.0.0.1", role: "master", health: health, port: 7001}),
+					)
+					c := f.client(t, ClientOption{ClusterOption: ClusterOption{PreferInitAddressRefresh: true}})
+					defer c.Close()
+					before := f.refresh.Load()
+					done := make(chan error, 1)
+					go func() { done <- do(c) }()
+					select {
+					case err := <-done:
+						if err != ErrNoSlot {
+							t.Fatalf("expected ErrNoSlot with no online node, got %v", err)
+						}
+					case <-time.After(time.Second):
+						c.Close()
+						<-done
+						t.Fatal("request without a deadline kept waiting for a shard with no online node")
+					}
+					if n := f.refresh.Load() - before; n != 1 {
+						t.Fatalf("expected one refresh before ErrNoSlot, got %d", n)
+					}
+					if f.sentTo("127.0.0.1:7001") != 0 || f.sentTo("127.0.0.10:7010") != 0 {
+						t.Fatal("sent a command without a route to its shard")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestClusterNoSlotRefreshReturnsError(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	f := &noPrimaryCluster{}
+	f.set(testShard([][2]int64{{0, 16383}}))
+	c := f.client(t, ClientOption{ClusterOption: ClusterOption{PreferInitAddressRefresh: true}})
+	defer c.Close()
+	want := errors.New("topology unavailable")
+	failed := NewErrorResult(want)
+	f.shards.Store(&failed)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Do(ctx, c.B().Set().Key("a").Value("1").Build()).Error(); err != want {
+		t.Fatalf("expected refresh error %v, got %v", want, err)
+	}
+}
+
+func TestClusterWaitForPrimaryRepicksPublishedRoute(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	pickers := map[string]func(*clusterClient) bool{
+		"single": func(c *clusterClient) bool {
+			cmd := c.B().Set().Key("a").Value("1").Build()
+			return c._pick(cmd.Slot(), false) != nil
+		},
+		"multi": func(c *clusterClient) bool {
+			routes, _ := c._pickMulti([]Completed{c.B().Set().Key("a").Value("1").Build(), c.B().Ping().Build()})
+			if routes == nil {
+				return false
+			}
+			for _, re := range routes.m {
+				retryp.Put(re)
+			}
+			connretryp.Put(routes)
+			return true
+		},
+		"multi cache": func(c *clusterClient) bool {
+			routes := c._pickMultiCache([]CacheableTTL{CT(c.B().Get().Key("a").Cache(), time.Minute)})
+			if routes == nil {
+				return false
+			}
+			for _, re := range routes.m {
+				retrycachep.Put(re)
+			}
+			connretrycachep.Put(routes)
+			return true
+		},
+	}
+	for name, pick := range pickers {
+		for _, publication := range []string{"refresh", "MOVED"} {
+			t.Run(name+"/"+publication, func(t *testing.T) {
+				f := &noPrimaryCluster{}
+				f.set(testShard([][2]int64{{0, 16383}},
+					testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}))
+				c := f.client(t, ClientOption{})
+				cmd := c.B().Set().Key("a").Value("1").Build()
+				slot := cmd.Slot()
+				if pick(c) {
+					t.Fatal("expected the route lookup to miss before publication")
+				}
+				// Publish after the failed lookup, before the wait decision.
+				if publication == "refresh" {
+					f.set(testShard([][2]int64{{0, 16383}},
+						testShardNode{endpoint: "127.0.0.2", role: "master", health: "online", port: 7002}))
+					if err := c.refresh(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					c.redirectOrNew("127.0.0.3:7003", nil, slot, RedirectMove)
+				}
+				before, repicked := f.refresh.Load(), false
+				if err := c.waitForPrimary(context.Background(), func() bool {
+					repicked = pick(c)
+					return repicked
+				}, slot, cmds.InitSlot); err != nil || !repicked {
+					t.Fatalf("discarded a published route after a stale miss: repicked=%t err=%v", repicked, err)
+				}
+				if n := f.refresh.Load() - before; n != 0 {
+					t.Fatalf("refreshed %d times instead of using the published route", n)
+				}
+			})
+		}
+	}
+}
+
+func TestClusterWaitForPrimaryKeylessBatchHasNoRoute(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	f := &noPrimaryCluster{}
+	f.set(testShard([][2]int64{{0, 16383}},
+		testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}))
+	c := f.client(t, ClientOption{})
+	for _, multi := range [][]Completed{nil, {c.B().Ping().Build()}} {
+		var slots []uint16
+		for _, cmd := range multi {
+			slots = append(slots, cmd.Slot())
+		}
+		if err := c.waitForPrimary(context.Background(), func() bool {
+			routes, _ := c._pickMulti(multi)
+			return routes != nil
+		}, slots...); err != ErrNoSlot {
+			t.Fatalf("expected ErrNoSlot for keyless batch without a writable route, got %v", err)
+		}
+	}
 }

@@ -159,81 +159,7 @@ func (c *clusterClient) refresh(ctx context.Context) (err error) {
 }
 
 func (c *clusterClient) lazyRefresh() {
-	c.scheduleRefresh(c.clusterRefreshStartDelay())
-}
-
-func (c *clusterClient) scheduleRefresh(delay time.Duration) {
-	if atomic.LoadUint32(&c.stop) != 0 {
-		return
-	}
-	c.sc.DelayDo(delay, c._lazyRefresh)
-	if atomic.LoadUint32(&c.stop) != 0 {
-		c.sc.Expedite(0)
-	}
-}
-
-func (c *clusterClient) errorRefresh() {
-	within := min(c.refreshInterval()/2, c.clusterRefreshMaxDelay())
-	var delay time.Duration
-	if within > 0 {
-		delay = time.Duration(util.FastRand(int(within)))
-	}
-	c.scheduleRefresh(delay)
-	c.sc.Expedite(within)
-}
-
-func (c *clusterClient) _lazyRefresh() error {
-	for {
-		if atomic.LoadUint32(&c.stop) != 0 {
-			return ErrClosing
-		}
-		c.sc.mu.Lock()
-		last := c.sc.ts
-		c.sc.mu.Unlock()
-		left := c.refreshInterval() - time.Since(last)
-		if left <= 0 {
-			return c._refresh()
-		}
-		timer := time.NewTimer(left)
-		select {
-		case <-timer.C:
-		case <-c.stopCh:
-			timer.Stop()
-			return ErrClosing
-		}
-	}
-}
-
-func (c *clusterClient) refreshInterval() time.Duration {
-	c.mu.RLock()
-	n := len(c.conns)
-	c.mu.RUnlock()
-	return min(max(time.Duration(n)*time.Millisecond, 250*time.Millisecond), time.Second)
-}
-
-func (c *clusterClient) waitRefresh(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if atomic.LoadUint32(&c.stop) != 0 {
-		return ErrClosing
-	}
-	fl := c.sc.next()
-	c.errorRefresh()
-	select {
-	case <-fl.ch:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if atomic.LoadUint32(&c.stop) != 0 {
-			return ErrClosing
-		}
-		return fl.err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.stopCh:
-		return ErrClosing
-	}
+	c.sc.DelayDo(c.clusterRefreshStartDelay(), c._refresh)
 }
 
 func (c *clusterClient) clusterRefreshStartDelay() time.Duration {
@@ -463,18 +389,6 @@ func (c *clusterClient) _refresh() (err error) {
 	var replaced map[conn]conn
 
 	c.mu.Lock()
-	if atomic.LoadUint32(&c.stop) != 0 {
-		for addr, fresh := range conns {
-			if old, ok := c.conns[addr]; !ok || old.conn != fresh.conn {
-				removes = append(removes, fresh.conn)
-			}
-		}
-		c.mu.Unlock()
-		for _, cc := range removes {
-			cc.Close()
-		}
-		return ErrClosing
-	}
 	// redirectOrNew may have changed c.conns while the lock was released above.
 	// Reconcile here, otherwise the conns it added are dropped without being closed.
 	for addr, cc := range c.conns {
@@ -757,16 +671,55 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 		return p, nil
 	}
 	for {
-		if err = c.waitRefresh(ctx); err != nil {
+		if err = c.refresh(ctx); err != nil {
 			return nil, err
 		}
 		if p = c._pick(slot, toReplica); p != nil {
 			return p, nil
 		}
-		if !c.retry || !c.unresolvedOnly([]uint16{slot}) {
-			return nil, ErrNoSlot
+		if err = c.waitForPrimary(ctx, func() bool {
+			p = c._pick(slot, toReplica)
+			return p != nil
+		}, slot); err != nil {
+			return nil, err
+		}
+		if p != nil {
+			return p, nil
 		}
 	}
+}
+
+// noSlotRetryInterval is the pause between topology refreshes while waiting for a primary.
+const noSlotRetryInterval = 100 * time.Millisecond
+
+// waitForPrimary pauses before the next refresh when every slot without a route belongs to a
+// shard that has no online primary yet. Nothing has been sent at this point.
+func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, slots ...uint16) error {
+	if !c.retry || !c.unresolvedOnly(slots) {
+		// A refresh or MOVED may have supplied a route since the failed pick.
+		if repick() {
+			return nil
+		}
+		return ErrNoSlot
+	}
+	timer := time.NewTimer(noSlotRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.stopCh:
+		return ErrClosing
+	}
+	// The timer can fire at the same time as cancellation or client shutdown.
+	// Recheck both before allowing another topology refresh.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if atomic.LoadUint32(&c.stop) != 0 {
+		return ErrClosing
+	}
+	return nil
 }
 
 // unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
@@ -1024,7 +977,7 @@ func (c *clusterClient) pickMulti(ctx context.Context, multi []Completed) (*conn
 		return conns, hasInit, nil
 	}
 	for {
-		if err := c.waitRefresh(ctx); err != nil {
+		if err := c.refresh(ctx); err != nil {
 			return nil, false, err
 		}
 		if conns, hasInit = c._pickMulti(multi); conns != nil {
@@ -1034,8 +987,14 @@ func (c *clusterClient) pickMulti(ctx context.Context, multi []Completed) (*conn
 		for i, cmd := range multi {
 			slots[i] = cmd.Slot()
 		}
-		if !c.retry || !c.unresolvedOnly(slots) {
-			return nil, false, ErrNoSlot
+		if err := c.waitForPrimary(ctx, func() bool {
+			conns, hasInit = c._pickMulti(multi)
+			return conns != nil
+		}, slots...); err != nil {
+			return nil, false, err
+		}
+		if conns != nil {
+			return conns, hasInit, nil
 		}
 	}
 }
@@ -1604,7 +1563,7 @@ func (c *clusterClient) pickMultiCache(ctx context.Context, multi []CacheableTTL
 		return conns, nil
 	}
 	for {
-		if err := c.waitRefresh(ctx); err != nil {
+		if err := c.refresh(ctx); err != nil {
 			return nil, err
 		}
 		if conns = c._pickMultiCache(multi); conns != nil {
@@ -1614,8 +1573,14 @@ func (c *clusterClient) pickMultiCache(ctx context.Context, multi []CacheableTTL
 		for i, cmd := range multi {
 			slots[i] = cmd.Cmd.Slot()
 		}
-		if !c.retry || !c.unresolvedOnly(slots) {
-			return nil, ErrNoSlot
+		if err := c.waitForPrimary(ctx, func() bool {
+			conns = c._pickMultiCache(multi)
+			return conns != nil
+		}, slots...); err != nil {
+			return nil, err
+		}
+		if conns != nil {
+			return conns, nil
 		}
 	}
 }
@@ -1907,7 +1872,6 @@ func (c *clusterClient) Mode() ClientMode {
 func (c *clusterClient) Close() {
 	if atomic.CompareAndSwapUint32(&c.stop, 0, 1) {
 		close(c.stopCh)
-		c.sc.Expedite(0)
 	}
 
 	c.mu.RLock()
