@@ -512,13 +512,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
         ShardsRefreshInterval: 10 * time.Second,
     },
 })
-```
 
-Note that scaling the number of replicas on an existing shard (e.g. via ElastiCache modify-replication-group)
-neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
-the client never discovers the new replicas and continues reading the old shard.
-
-```golang
 // Connect to sentinels
 client, err := rueidis.NewClient(rueidis.ClientOption{
     InitAddress: []string{"127.0.0.1:26379", "127.0.0.1:26380", "127.0.0.1:26381"},
@@ -534,6 +528,20 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
     },
 })
 ```
+
+### Cluster topology refreshes
+
+Note that scaling the number of replicas on an existing shard (e.g. via ElastiCache modify-replication-group)
+neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
+the client never discovers the new replicas and continues reading the old shard.
+
+If `CLUSTER SHARDS` still advertises a slot with an online replica but no online primary,
+requests keep waiting for a route until their context is done or the client closes. `DisableRetry`
+ends this wait after the first refresh. Unadvertised slots and shards with no online nodes return
+`ErrNoSlot` after that refresh. A failed refresh returns its error. A routing miss triggers a
+topology refresh; requests pause 100ms between subsequent refresh attempts while waiting for a primary.
+Use a context deadline to limit the total wait; a context without one can wait until canceled
+or the client closes.
 
 ### Redis URL
 
