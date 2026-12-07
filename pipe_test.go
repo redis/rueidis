@@ -1788,6 +1788,56 @@ func TestBlockWriteWithNoMaxFlushDelay(t *testing.T) {
 	}
 }
 
+func TestWriteWithYieldBeforeFlush(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, mock, cancel, _ := setup(t, ClientOption{
+		AlwaysPipelining: true,
+		YieldBeforeFlush: true,
+	})
+	defer cancel()
+	times := 2000
+	wg := sync.WaitGroup{}
+	wg.Add(times)
+
+	for range times {
+		go func() {
+			defer wg.Done()
+			ExpectOK(t, p.Do(context.Background(), cmds.NewCompleted([]string{"PING"})))
+		}()
+	}
+	for range times {
+		mock.Expect("PING").ReplyString("OK")
+	}
+	wg.Wait()
+}
+
+func TestBlockWriteWithYieldBeforeFlush(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, mock, cancel, _ := setup(t, ClientOption{
+		AlwaysPipelining: true,
+		YieldBeforeFlush: true,
+	})
+	defer cancel()
+	times := 2000
+	wg := sync.WaitGroup{}
+	wg.Add(times)
+
+	for range times {
+		go func() {
+			defer wg.Done()
+			for _, resp := range p.DoMulti(context.Background(),
+				cmds.NewBlockingCompleted([]string{"PING"}),
+				cmds.NewBlockingCompleted([]string{"PING"})).s {
+				ExpectOK(t, resp)
+			}
+		}()
+	}
+	for range times {
+		mock.Expect("PING").ReplyString("OK").Expect("PING").ReplyString("OK")
+	}
+	wg.Wait()
+}
+
 func TestWriteMultiFlush(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	p, mock, cancel, _ := setup(t, ClientOption{})
