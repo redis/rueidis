@@ -208,16 +208,9 @@ type clusterslots struct {
 	useShards bool
 }
 
-// clusterTopology is a parsed CLUSTER SLOTS/SHARDS reply.
-type clusterTopology struct {
-	groups        map[string]group // keyed by primary address
-	replicaGroups []group          // online replicas of shards without an online primary
-	unresolved    [][2]int64       // slot ranges of shards without an online primary
-}
-
-func (s clusterslots) parse(tls bool) clusterTopology {
+func (s clusterslots) parse(tls bool) (map[string]group, []group) {
 	if !s.useShards {
-		return clusterTopology{groups: parseSlots(s.reply.val, s.addr)}
+		return parseSlots(s.reply.val, s.addr), nil
 	}
 	return parseShards(s.reply.val, s.addr, tls)
 }
@@ -248,8 +241,7 @@ func (c *clusterClient) _refresh() (err error) {
 		return err
 	}
 
-	topology := result.parse(c.opt.TLSConfig != nil)
-	groups := topology.groups
+	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
@@ -257,7 +249,9 @@ func (c *clusterClient) _refresh() (err error) {
 			conns[nodeInfo.Addr] = connrole{conn: c.connFn(nodeInfo.Addr, c.opt)}
 		}
 	}
-	for _, g := range topology.replicaGroups {
+	var unresolved [][2]int64
+	for _, g := range replicaGroups {
+		unresolved = append(unresolved, g.slots...)
 		for _, nodeInfo := range g.nodes {
 			conns[nodeInfo.Addr] = connrole{conn: c.connFn(nodeInfo.Addr, c.opt)}
 		}
@@ -354,11 +348,11 @@ func (c *clusterClient) _refresh() (err error) {
 	}
 	// Shards without an online primary serve reads from their online replicas.
 	// Writes are never routed to them; their slots stay empty in wslots.
-	if c.opt.SendToReplicas != nil && len(topology.replicaGroups) > 0 {
+	if c.opt.SendToReplicas != nil && len(replicaGroups) > 0 {
 		if len(rslots) == 0 {
 			rslots = make([][]NodeInfo, 16384)
 		}
-		for _, g := range topology.replicaGroups {
+		for _, g := range replicaGroups {
 			prepareNodes(g.nodes)
 			selectorNodes := g.nodes
 			if c.opt.ReadNodeSelector != nil {
@@ -410,7 +404,7 @@ func (c *clusterClient) _refresh() (err error) {
 		}
 	}
 	if replaced != nil {
-		for _, g := range append(slices.Collect(maps.Values(groups)), topology.replicaGroups...) {
+		for _, g := range append(slices.Collect(maps.Values(groups)), replicaGroups...) {
 			hit := false
 			for i := range g.nodes {
 				if _, ok := replaced[g.nodes[i].conn]; ok {
@@ -439,7 +433,7 @@ func (c *clusterClient) _refresh() (err error) {
 	}
 	c.wslots = wslots
 	c.rslots = rslots
-	c.unresolved = topology.unresolved
+	c.unresolved = unresolved
 	c.conns = conns
 	c.mu.Unlock()
 
@@ -571,9 +565,10 @@ func parseSlots(slots RedisMessage, defaultAddr string) map[string]group {
 // parseShards - map redis shards for each redis nodes/addresses
 // defaultAddr is needed in case the node does not know its own IP
 // Shards with advertised slots, online replicas, and no online primary are
-// reported in unresolved and replicaGroups.
-func parseShards(shards RedisMessage, defaultAddr string, tls bool) clusterTopology {
-	topology := clusterTopology{groups: make(map[string]group, len(shards.values()))}
+// reported in replicaGroups.
+func parseShards(shards RedisMessage, defaultAddr string, tls bool) (map[string]group, []group) {
+	groups := make(map[string]group, len(shards.values()))
+	var replicaGroups []group
 	for _, v := range shards.values() {
 		m := -1
 		shard, _ := v.AsMap()
@@ -608,13 +603,12 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) clusterTopol
 		}
 		if m >= 0 {
 			g.nodes[0], g.nodes[m] = g.nodes[m], g.nodes[0]
-			topology.groups[g.nodes[0].Addr] = g
+			groups[g.nodes[0].Addr] = g
 		} else if len(g.slots) > 0 && len(g.nodes) > 0 {
-			topology.unresolved = append(topology.unresolved, g.slots...)
-			topology.replicaGroups = append(topology.replicaGroups, g)
+			replicaGroups = append(replicaGroups, g)
 		}
 	}
-	return topology
+	return groups, replicaGroups
 }
 
 func (c *clusterClient) runClusterTopologyRefreshment() {

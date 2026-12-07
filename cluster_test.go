@@ -6232,7 +6232,7 @@ func TestClusterSlotsParsing(t *testing.T) {
 func TestClusterShardsParsing(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	t.Run("master selection", func(t *testing.T) {
-		result := parseShards(shardsRespTls.val, "127.0.0.1:5", true).groups
+		result, _ := parseShards(shardsRespTls.val, "127.0.0.1:5", true)
 		if len(result) != 1 {
 			t.Fatalf("unexpected result %v", result)
 		}
@@ -6242,7 +6242,7 @@ func TestClusterShardsParsing(t *testing.T) {
 	})
 
 	t.Run("port selection", func(t *testing.T) {
-		result := parseShards(shardsRespTls.val, "127.0.0.1:5", true).groups
+		result, _ := parseShards(shardsRespTls.val, "127.0.0.1:5", true)
 		if len(result) != 1 {
 			t.Fatalf("unexpected result %v", result)
 		}
@@ -6259,7 +6259,7 @@ func TestClusterShardsParsing(t *testing.T) {
 			}
 		}
 
-		result = parseShards(shardsRespTls.val, "127.0.0.1:5", false).groups
+		result, _ = parseShards(shardsRespTls.val, "127.0.0.1:5", false)
 		if len(result) != 1 {
 			t.Fatalf("unexpected result %v", result)
 		}
@@ -6278,7 +6278,7 @@ func TestClusterShardsParsing(t *testing.T) {
 	})
 
 	t.Run("master position", func(t *testing.T) {
-		result := parseShards(shardsRespTls.val, "127.0.0.1:5", true).groups
+		result, _ := parseShards(shardsRespTls.val, "127.0.0.1:5", true)
 		if len(result) != 1 {
 			t.Fatalf("unexpected result %v", result)
 		}
@@ -12787,6 +12787,7 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 						f := &noPrimaryCluster{}
 						f.set(tc.advert)
 						c := f.client(t, tc.opt)
+						start := time.Now()
 						cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 						if tc.ctx != nil {
 							cancel()
@@ -12798,7 +12799,6 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 							defer timer.Stop()
 						}
 						before := f.refresh.Load()
-						start := time.Now()
 						err := op.do(cctx, c)
 						elapsed := time.Since(start)
 						if err != tc.want {
