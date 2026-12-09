@@ -1501,6 +1501,9 @@ func (m *RedisMessage) AsGeosearch() ([]GeoLocation, error) {
 			loc.Name = v.string()
 		} else {
 			info := v.values()
+			if len(info) == 0 {
+				return nil, fmt.Errorf("got 0, expected at least 1")
+			}
 			var i int
 
 			//name
@@ -1523,7 +1526,7 @@ func (m *RedisMessage) AsGeosearch() ([]GeoLocation, error) {
 			if i < len(info) && info[i].array != nil {
 				cord := info[i].values()
 				if len(cord) < 2 {
-					return nil, fmt.Errorf("got %d, expected 2", len(info))
+					return nil, fmt.Errorf("got %d, expected 2", len(cord))
 				}
 				loc.Longitude, _ = cord[0].AsFloat64()
 				loc.Latitude, _ = cord[1].AsFloat64()
