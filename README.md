@@ -197,6 +197,8 @@ If the OpenTelemetry is enabled by the `rueidisotel.NewClient(option)`, then the
 - rueidis_do_cache_miss
 - rueidis_do_cache_hits
 
+In that case, `rueidis_command_duration_seconds` samples from `DoCache`/`DoMultiCache` are tagged with a `db.cache.source` attribute (`local` or `remote`) so you can tell which operations were executed against valkey and which were served from the client-side memory.
+
 ### MGET/JSON.MGET Client-Side Caching Helpers
 
 `rueidis.MGetCache` and `rueidis.JsonMGetCache` are handy helpers fetching multiple keys across different slots through the client-side caching.
@@ -247,7 +249,6 @@ Please refer to the full example at [rueidisaside](https://github.com/redis/ruei
 
 ### Disable Client-Side Caching
 
-Some Redis providers don't support client-side caching, ex. Google Cloud Memorystore.
 You can disable client-side caching by setting `ClientOption.DisableCache` to `true`.
 This will also fall back `client.DoCache()` and `client.DoMultiCache()` to `client.Do()` and `client.DoMulti()`.
 
@@ -592,6 +593,8 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
   },
 })
 ```
+
+On Google Cloud, the `WithZoneAwareReads` option of [rueidisgcp](./rueidisgcp) detects the zone of the caller and sets these options for you.
 
 For deployments that only provide the availability zone via the INFO command (e.g. AWS ElastiCache for Valkey 7.2+), set the `AZFromInfo`
  option as well as `EnableReplicaAZInfo`.

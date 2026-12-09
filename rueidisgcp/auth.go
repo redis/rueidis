@@ -11,6 +11,7 @@ import (
 	"github.com/redis/rueidis"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/impersonate"
 )
 
 // Defaults used when the matching IAMAuthOptions field is left empty.
@@ -41,6 +42,9 @@ const credentialRetry = 30 * time.Second
 //
 // The access tokens come from CustomTokenSource, or from ADC when it is nil; that identity
 // needs roles/memorystore.dbConnectionUser on the instance.
+//
+// With ImpersonateSA and no CustomTokenSource, ADC impersonates that service account: the
+// tokens are issued for it, so it is the identity that needs the role.
 type IAMAuthOptions struct {
 	// Username is sent with AUTH. Memorystore accepts only "default" or the email of the
 	// IAM principal. Empty means ClientOption.Username when NewClient or
@@ -56,10 +60,24 @@ type IAMAuthOptions struct {
 	// Credentials, for tokens you get your own way. If it caches tokens, it must hand out a
 	// new one once the current token has less than RefreshBuffer left: rueidisgcp asks for a
 	// new token then, and live connections would otherwise re-AUTH with the old one.
+	// It takes precedence over ImpersonateSA.
 	CustomTokenSource oauth2.TokenSource
 	// Scopes are the OAuth2 scopes requested from Application Default Credentials;
 	// DefaultCloudPlatformScope when empty. They aren't used with CustomTokenSource.
+	// With ImpersonateSA, they are the scopes of the impersonated tokens.
 	Scopes []string
+	// ImpersonateSA is the email of a service account to impersonate: the tokens are issued
+	// for that account, for example to reach an instance in another project. Application
+	// Default Credentials impersonate it through the IAM Service Account Credentials API,
+	// and need roles/iam.serviceAccountTokenCreator on the account, or with Delegates on the
+	// first account of the chain. The tokens last an hour and are renewed like ADC's. To
+	// impersonate with other credentials, pass your own impersonate.CredentialsTokenSource
+	// as CustomTokenSource.
+	ImpersonateSA string
+	// Delegates is the delegation chain for ImpersonateSA, usually empty. Each service
+	// account in it needs roles/iam.serviceAccountTokenCreator on the next one, and the last
+	// one on ImpersonateSA.
+	Delegates []string
 
 	// DisableProactiveReauth turns off re-AUTH on live connections. Every new connection
 	// still gets a fresh token, but a live connection keeps the token it authenticated with:
@@ -174,12 +192,34 @@ func NewIAMTokenProvider(ctx context.Context, opt IAMAuthOptions) (IAMTokenProvi
 // can check the parameters without a metadata server.
 var findDefaultCredentials = google.FindDefaultCredentialsWithParams
 
+// impersonateTokenSource creates the token source of IAMAuthOptions.ImpersonateSA. It is a
+// variable so tests can check the parameters without the IAM Service Account Credentials API.
+var impersonateTokenSource = impersonate.CredentialsTokenSource
+
 // newBaseSource creates the token source the cache fetches from: CustomTokenSource when set,
 // otherwise Application Default Credentials. The source keeps ctx for later refreshes, so
 // the caller passes a context that is never cancelled.
+//
+// With ImpersonateSA, ADC impersonates that service account: the tokens are issued for it.
 func newBaseSource(ctx context.Context, opt IAMAuthOptions) (oauth2.TokenSource, error) {
 	if opt.CustomTokenSource != nil {
 		return opt.CustomTokenSource, nil
+	}
+	if opt.ImpersonateSA != "" {
+		// No Lifetime: with one, impersonate.CredentialsTokenSource fetches a single token
+		// and hands it out forever, without renewing it. Without one, the tokens last an
+		// hour and the library's cache renews them 10s before they expire; as for key files
+		// below, early renewal relies on oauth2's ReuseTokenSource sharing its token object
+		// with rueidisgcp's cache.
+		src, err := impersonateTokenSource(ctx, impersonate.CredentialsConfig{
+			TargetPrincipal: opt.ImpersonateSA,
+			Scopes:          opt.Scopes,
+			Delegates:       opt.Delegates,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("rueidisgcp: impersonating %s: %w", opt.ImpersonateSA, err)
+		}
+		return src, nil
 	}
 	// ADC keeps its own token cache, which renews tokens 10s before they expire unless told
 	// otherwise. EarlyTokenRefresh makes it renew at the same point as rueidisgcp's cache, so a
@@ -422,6 +462,11 @@ func WithDefaultIAM() Option {
 
 // WithIAMOptions authenticates with IAM access tokens configured by iamOpt. NewClient's ctx
 // bounds the token setup (see NewIAMTokenProvider).
+//
+// When Memorystore rejects a new connection with an IAM backend error (ERR_IAM_EXHAUSTED or
+// ERR_IAM_OTHER), the next connections wait with exponential backoff before dialing, so
+// re-dials don't add to the load that caused the error. NewClient and ResolveClientOption do
+// this by wrapping the ClientOption's dialer, including your own DialCtxFn or DialFn.
 func WithIAMOptions(iamOpt IAMAuthOptions) Option {
 	return func(c *config) { c.iam = &iamOpt }
 }

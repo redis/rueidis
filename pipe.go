@@ -98,6 +98,7 @@ type pipe struct {
 	noNoDelay       bool
 	optIn           bool
 	noSubAuth       bool // see dropsSubscribedAuth
+	yieldFlush      bool
 }
 
 type pipeFn func(ctx context.Context, connFn func(ctx context.Context) (net.Conn, error), option *ClientOption) (p *pipe, err error)
@@ -124,6 +125,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 		pinggap:       option.Dialer.KeepAlive,
 		maxFlushDelay: option.MaxFlushDelay,
 		noNoDelay:     option.DisableTCPNoDelay,
+		yieldFlush:    option.YieldBeforeFlush,
 
 		r2ps:  r2ps,
 		optIn: isOptIn(option.ClientTrackingOptions),
@@ -559,6 +561,8 @@ func (p *pipe) _backgroundWrite() (err error) {
 
 		flushDelay = p.maxFlushDelay
 		flushStart = time.Time{}
+
+		yielded bool
 	)
 
 	for err == nil {
@@ -567,9 +571,16 @@ func (p *pipe) _backgroundWrite() (err error) {
 				flushStart = time.Now()
 			}
 			if p.w.Buffered() != 0 {
+				// Let concurrent callers enqueue more commands into this write syscall, at most once per flush.
+				if p.yieldFlush && !yielded && p.loadWaits() > 1 {
+					yielded = true
+					runtime.Gosched()
+					continue
+				}
 				if err = p.w.Flush(); err != nil {
 					break
 				}
+				yielded = false
 			}
 			ones[0], multi, ch = p.queue.WaitForWrite()
 			if flushDelay != 0 && p.loadWaits() > 1 { // do not delay for sequential usage

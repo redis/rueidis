@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ func MetricAttrs(attrs ...attribute.KeyValue) Option {
 		// Allocate slices once and use many times
 		o.addOpts = []metric.AddOption{mAttrs}
 		o.recordOpts = []metric.RecordOption{mAttrs}
+		o.metricAttrs = attrs
 	}
 }
 
@@ -66,7 +68,8 @@ type dialTracer struct {
 	tAttrs trace.SpanStartEventOption
 }
 
-// WithHistogramOption sets the HistogramOption.
+// WithHistogramOption sets the HistogramOption: the bucket boundaries, in seconds, of the
+// latency histograms rueidis_command_duration_seconds and rueidis_dial_latency.
 // If not set, DefaultHistogramBuckets will be used.
 func WithHistogramOption(histogramOption HistogramOption) Option {
 	return func(cli *otelclient) {
@@ -147,6 +150,10 @@ func newClient(opts ...Option) (*otelclient, error) {
 	for _, opt := range opts {
 		opt(cli)
 	}
+	cli.cacheLocalOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
+		append(slices.Clone(cli.metricAttrs), cacheSource.String("local"))...))}
+	cli.cacheRemoteOpts = []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(
+		append(slices.Clone(cli.metricAttrs), cacheSource.String("remote"))...))}
 	if cli.histogramOption.Buckets == nil {
 		cli.histogramOption.Buckets = defaultHistogramBuckets
 	}
@@ -179,7 +186,7 @@ func newClient(opts ...Option) (*otelclient, error) {
 	cli.duration, err = cli.meter.Float64Histogram(
 		"rueidis_command_duration_seconds",
 		metric.WithUnit("s"),
-		metric.WithExplicitBucketBoundaries(defaultHistogramBuckets...),
+		metric.WithExplicitBucketBoundaries(cli.histogramOption.Buckets...),
 	)
 	if err != nil {
 		return nil, err
