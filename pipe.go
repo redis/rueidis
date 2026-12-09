@@ -97,6 +97,7 @@ type pipe struct {
 	r2ps            bool // identify this pipe is used for resp2 pubsub or not
 	noNoDelay       bool
 	optIn           bool
+	noSubAuth       bool // see dropsSubscribedAuth
 	yieldFlush      bool
 }
 
@@ -285,6 +286,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 				p.version = int32(vv)
 			}
 		}
+		p.noSubAuth = dropsSubscribedAuth(p.info)
 		p.onInvalidations = option.OnInvalidations
 	} else {
 		if !option.DisableCache {
@@ -2037,10 +2039,11 @@ func (p *pipe) stopLifetimeTimer() bool {
 // dedicated pub/sub pipe would otherwise never be refreshed and be dropped by
 // the server once its credentials expire. Only a nobg pipe, as used by the
 // stream pool, still pauses the refresh: DoStream owns its connection
-// synchronously and cannot share it with a concurrent AUTH.
+// synchronously and cannot share it with a concurrent AUTH. So does a pipe to
+// a server that can leave the AUTH unanswered, see dropsSubscribedAuth.
 func (p *pipe) StopTimer() bool {
 	stopped := p.stopLifetimeTimer()
-	if p.authTimer != nil && p.queue == nil {
+	if p.authTimer != nil && (p.queue == nil || p.noSubAuth) {
 		stopped = p.authTimer.Stop() && stopped
 	}
 	return stopped
@@ -2058,7 +2061,7 @@ func (p *pipe) ResetTimer() bool {
 			p.lftmTimer.Stop()
 		}
 	}
-	if p.authTimer != nil && p.queue == nil {
+	if p.authTimer != nil && (p.queue == nil || p.noSubAuth) {
 		if at := p.authRefreshAt.Load(); at != nil && !at.IsZero() {
 			reset = p.authTimer.Reset(time.Until(*at)) && reset
 			// Same race as above, with Close or _background stopping authTimer.
@@ -2068,6 +2071,29 @@ func (p *pipe) ResetTimer() bool {
 		}
 	}
 	return reset
+}
+
+// dropsSubscribedAuth reports whether the server is a Valkey release whose module auth refuses subscribed
+// RESP3 clients (valkey-io/valkey#4862, fixed by valkey-io/valkey#4863). An AUTH on a subscribed connection
+// can then get no reply and shift every later reply, so its pipes pause the refresh while checked out.
+func dropsSubscribedAuth(info map[string]RedisMessage) bool {
+	var major, minor, patch int
+	server, version := info["server"], info["version"]
+	if server.string() != "valkey" {
+		return false
+	}
+	if _, err := fmt.Sscanf(version.string(), "%d.%d.%d", &major, &minor, &patch); err != nil {
+		return false
+	}
+	switch {
+	case major == 8 && minor == 1:
+		return patch >= 1 && patch <= 11
+	case major == 9 && minor == 0:
+		return patch <= 7
+	case major == 9 && minor == 1:
+		return patch <= 3
+	}
+	return false
 }
 
 func (p *pipe) expired() {

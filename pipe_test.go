@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -8048,5 +8049,218 @@ func TestLifetimeTimerCrossTimerConstruction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDropsSubscribedAuth(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		server  string
+		version string
+		want    bool
+	}{
+		{name: "8.0.9", server: "valkey", version: "8.0.9", want: false},
+		{name: "8.1.0", server: "valkey", version: "8.1.0", want: false},
+		{name: "8.1.1", server: "valkey", version: "8.1.1", want: true},
+		{name: "8.1.11", server: "valkey", version: "8.1.11", want: true},
+		{name: "8.1.12", server: "valkey", version: "8.1.12", want: false},
+		{name: "8.2.0", server: "valkey", version: "8.2.0", want: false},
+		{name: "9.0.0", server: "valkey", version: "9.0.0", want: true},
+		{name: "9.0.7", server: "valkey", version: "9.0.7", want: true},
+		{name: "9.0.8", server: "valkey", version: "9.0.8", want: false},
+		{name: "9.1.0", server: "valkey", version: "9.1.0", want: true},
+		{name: "9.1.3", server: "valkey", version: "9.1.3", want: true},
+		{name: "9.1.4", server: "valkey", version: "9.1.4", want: false},
+		{name: "9.2.0", server: "valkey", version: "9.2.0", want: false},
+		{name: "10.0.0", server: "valkey", version: "10.0.0", want: false},
+		{name: "redis 9.1.0", server: "redis", version: "9.1.0", want: false},
+		{name: "trailing suffix", server: "valkey", version: "9.1.0-suffix", want: true},
+		{name: "incomplete version", server: "valkey", version: "9.1", want: false},
+		{name: "empty version", server: "valkey", version: "", want: false},
+		{name: "missing version", server: "valkey", want: false},
+		{name: "missing server", version: "9.1.0", want: false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			info := map[string]RedisMessage{}
+			if c.server != "" {
+				info["server"] = strmsg('+', c.server)
+			}
+			if c.version != "" {
+				info["version"] = strmsg('+', c.version)
+			}
+			if got := dropsSubscribedAuth(info); got != c.want {
+				t.Fatalf("dropsSubscribedAuth(server=%q, version=%q) = %v, want %v", c.server, c.version, got, c.want)
+			}
+		})
+	}
+	if dropsSubscribedAuth(nil) {
+		t.Fatal("dropsSubscribedAuth(nil) = true, want false")
+	}
+}
+
+// A dedicated RESP3 subscription against a server that leaves the credential refresh AUTH
+// unanswered, the failure from valkey-io/valkey#231: on the affected Valkey releases a module
+// AUTH on a subscribed RESP3 connection gets no reply, so the reply of every later command is
+// matched to the command before it. The server here is a few lines of in-memory RESP3 over
+// net.Pipe: it answers everything except an AUTH that arrives on a connection holding a
+// subscription, which it drops without a reply while it keeps serving that connection.
+//
+// _newPipe reads the server and version fields of the HELLO reply and dropsSubscribedAuth
+// (see pipe.go) marks the affected releases. Their pipes pause the auth refresh while checked
+// out, like every pipe did before v1.0.80, so the refresh AUTH never lands on a subscribed
+// connection. A connection to a release outside the range keeps renewing as before.
+
+// silentAuthServer counts the AUTH commands it receives by whether the connection that sent
+// them held a subscription at the time.
+type silentAuthServer struct {
+	version                   string
+	authSubscribed, authPlain atomic.Int64
+}
+
+func (s *silentAuthServer) serve(conn net.Conn) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	subscriptions := 0
+	for {
+		m, err := readNextMessage(r)
+		if err != nil {
+			return
+		}
+		args := m.values()
+		var reply RedisMessage
+		switch strings.ToUpper(args[0].string()) {
+		case "HELLO":
+			reply = slicemsg('%', []RedisMessage{
+				strmsg('+', "server"), strmsg('+', "valkey"),
+				strmsg('+', "version"), strmsg('+', s.version),
+				strmsg('+', "proto"), {typ: ':', intlen: 3},
+			})
+		case "CLIENT":
+			reply = strmsg('+', "OK")
+		case "SUBSCRIBE":
+			subscriptions++
+			reply = slicemsg('>', []RedisMessage{
+				strmsg('+', "subscribe"),
+				strmsg('$', args[1].string()),
+				{typ: ':', intlen: int64(subscriptions)},
+			})
+		case "AUTH":
+			if subscriptions > 0 {
+				s.authSubscribed.Add(1)
+				continue // no reply, and the connection stays usable
+			}
+			s.authPlain.Add(1)
+			reply = strmsg('+', "OK")
+		case "PING":
+			reply = strmsg('+', "PONG")
+		case "GET":
+			reply = strmsg('$', "value-of-"+args[1].string())
+		default:
+			reply = strmsg('-', "ERR unknown command")
+		}
+		if err := write(conn, reply); err != nil {
+			return
+		}
+	}
+}
+
+const silentAuthFirstRefresh = 200 * time.Millisecond
+
+// newSilentAuthClient connects a client to srv. With refresh set, each of its connections asks
+// for the next credentials shortly after it opens and after every refresh; without, none ever does.
+func newSilentAuthClient(t *testing.T, srv *silentAuthServer, refresh bool) Client {
+	t.Helper()
+	client, err := NewClient(ClientOption{
+		InitAddress:       []string{"in-memory:6379"},
+		ForceSingleClient: true,
+		DisableCache:      true,
+		// No background PING, so that the only commands on the wire are the test's.
+		Dialer: net.Dialer{KeepAlive: -1},
+		DialCtxFn: func(context.Context, string, *net.Dialer, *tls.Config) (net.Conn, error) {
+			c, s := net.Pipe()
+			go srv.serve(s)
+			return c, nil
+		},
+		AuthCredentialsFn: func(AuthCredentialsContext) (AuthCredentials, error) {
+			creds := AuthCredentials{Username: "u", Password: "p"}
+			if refresh {
+				// Every invocation asks for the next refresh shortly, so the test does not depend
+				// on the order in which the connections call back: a client-wide call count would
+				// let an early refresh of the shared connection consume the short deadline of the
+				// dedicated connection, whose timer is paused and would never refresh again.
+				creds.RefreshAfter = time.Now().Add(silentAuthFirstRefresh)
+			}
+			return creds, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// subscribeDedicated returns a dedicated connection of client subscribed to channel "a".
+func subscribeDedicated(t *testing.T, client Client) DedicatedClient {
+	t.Helper()
+	ded, release := client.Dedicate()
+	t.Cleanup(release)
+	ded.SetPubSubHooks(PubSubHooks{OnMessage: func(PubSubMessage) {}})
+	if err := ded.Do(t.Context(), ded.B().Subscribe().Channel("a").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	return ded
+}
+
+// setupSilentAuth returns a dedicated connection that is subscribed to channel "a" and has
+// been through its first credential refresh time, with the server it talks to.
+func setupSilentAuth(t *testing.T, version string) (*silentAuthServer, DedicatedClient) {
+	t.Helper()
+	srv := &silentAuthServer{version: version}
+	client := newSilentAuthClient(t, srv, true)
+	if err := client.Do(t.Context(), client.B().Ping().Build()).Error(); err != nil { // opens the shared connection
+		t.Fatal(err)
+	}
+	ded := subscribeDedicated(t, client)
+	time.Sleep(3 * silentAuthFirstRefresh) // both connections are past their refresh time
+	return srv, ded
+}
+
+// getSilentAuth runs GET key with a deadline and reports the value, or the error.
+func getSilentAuth(t *testing.T, ded DedicatedClient, key string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	return ded.Do(ctx, ded.B().Get().Key(key).Build()).ToString()
+}
+
+// An affected release pauses the refresh on the dedicated connection: no AUTH is sent on the
+// subscribed connection, the shared connection of the same client still renews, and every reply
+// reaches the command that issued it.
+func TestDedicatedAuthRefreshDetectedServer(t *testing.T) {
+	srv, ded := setupSilentAuth(t, "9.1.0")
+	if n := srv.authSubscribed.Load(); n != 0 {
+		t.Errorf("%d refresh AUTH sent on the subscribed connection", n)
+	}
+	if n := srv.authPlain.Load(); n == 0 {
+		t.Errorf("the connection without a subscription did not refresh")
+	}
+	if v, err := getSilentAuth(t, ded, "k1"); err != nil || v != "value-of-k1" {
+		t.Errorf("GET k1 = %q, %v", v, err)
+	}
+	// A SUBSCRIBE after the first refresh must not trip the out-of-order panic.
+	if err := ded.Do(t.Context(), ded.B().Subscribe().Channel("b").Build()).Error(); err != nil {
+		t.Errorf("SUBSCRIBE b = %v", err)
+	}
+}
+
+// A release outside the affected range keeps the v1.0.80 behavior: the refresh AUTH is still
+// sent on a dedicated connection, because the server does not drop it there.
+func TestDedicatedAuthRefreshUnaffectedServer(t *testing.T) {
+	srv, _ := setupSilentAuth(t, "9.1.4")
+	for deadline := time.Now().Add(2 * time.Second); srv.authSubscribed.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the refresh AUTH was not sent on the subscribed connection")
+		}
 	}
 }
