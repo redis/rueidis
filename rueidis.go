@@ -147,6 +147,8 @@ type ClientOption struct {
 	// If set, ReadNodeSelector is prioritized over ReplicaSelector.
 	// If the returned index is out of range, the primary node will be selected.
 	// The function is called only when SendToReplicas returns true.
+	// nodes[0] is the primary; it is a zero NodeInfo while the shard has no online primary,
+	// and selecting it then falls back to the first replica.
 	// Each NodeInfo must not be modified.
 	// NOTE: This function can't be used with ReplicaSelector option.
 	ReadNodeSelector ReadNodeSelectorFunc
@@ -263,7 +265,9 @@ type ClientOption struct {
 	ShuffleInit bool
 	// ClientNoTouch controls whether commands alter LRU/LFU stats
 	ClientNoTouch bool
-	// DisableRetry disables retrying read-only commands under network errors
+	// DisableRetry disables retrying read-only commands under network errors and waiting
+	// for an online primary when CLUSTER SHARDS still advertises the requested slots.
+	// By default, that wait ends when a primary appears, ctx is done, or the client closes.
 	DisableRetry bool
 	// DisableCache falls back Client.DoCache/Client.DoMultiCache to Client.Do/Client.DoMulti
 	DisableCache bool

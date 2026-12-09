@@ -518,6 +518,9 @@ Note that scaling the number of replicas on an existing shard (e.g. via ElastiCa
 neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
 the client never discovers the new replicas and continues reading the old shard.
 
+Requests for a slot whose shard has an online replica but no online primary wait for a primary
+until the request context is done or the client closes. `DisableRetry` returns `ErrNoSlot` instead.
+
 ```golang
 // Connect to sentinels
 client, err := rueidis.NewClient(rueidis.ClientOption{
