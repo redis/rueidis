@@ -70,6 +70,7 @@ type pipe struct {
 	clhks           atomic.Value // closed hook, invoked after the conn is closed
 	queue           queue
 	cache           CacheStore
+	cacheStats      *CacheStats
 	pshks           atomic.Pointer[pshks] // pubsub hook, registered by the SetPubSubHooks
 	error           atomic.Pointer[errs]
 	r               *bufio.Reader
@@ -145,6 +146,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 		cacheStoreFn := option.NewCacheStoreFn
 		if cacheStoreFn == nil {
 			cacheStoreFn = newLRU
+			p.cacheStats = option.CacheStats
 		}
 		p.cache = cacheStoreFn(CacheStoreOption{CacheSizeEachConn: option.CacheSizeEachConn})
 	}
@@ -374,6 +376,9 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 			}
 		}
 	}
+	if p.cacheStats != nil {
+		p.cacheStats.add(p)
+	}
 	// The timer callbacks reach the other timers' fields: refreshAuth can
 	// reach _exit and _background, which read lftmTimer and pingTimer, and
 	// expired calls Close, which reads authTimer and pingTimer. A due timer
@@ -458,6 +463,9 @@ func (p *pipe) _exit(err error) {
 	p.stopLifetimeTimer()
 	atomic.CompareAndSwapInt32(&p.state, 1, 2) // stop accepting new requests
 	_ = p.conn.Close()                         // force both read & write goroutine to exit
+	if p.cacheStats != nil {
+		p.cacheStats.remove(p)
+	}
 	p.clhks.Load().(func(error))(err)
 }
 

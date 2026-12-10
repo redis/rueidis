@@ -8050,3 +8050,70 @@ func TestLifetimeTimerCrossTimerConstruction(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheStats(t *testing.T) {
+	value := strmsg('+', "v")
+	const cmd = "GET"
+	bytes := int64(entryMinSize + 2*(len("a")+len(cmd)) + len("v"))
+	var stats CacheStats
+	options := ClientOption{CacheStats: &stats, CacheSizeEachConn: int(bytes), AlwaysPipelining: true}
+	first, _, closeFirst, disconnectFirst := setup(t, options)
+	defer closeFirst()
+	_, _, closeSecond, _ := setup(t, options)
+	defer closeSecond()
+
+	check := func(wantUsage, wantCapacity int64, wantMax float64) {
+		t.Helper()
+		usage, capacity, maxUtilization := stats.Snapshot()
+		if usage != wantUsage || capacity != wantCapacity || maxUtilization != wantMax {
+			t.Fatalf("snapshot = (%d, %d, %g), want (%d, %d, %g)",
+				usage, capacity, maxUtilization, wantUsage, wantCapacity, wantMax)
+		}
+	}
+
+	now := time.Now().Add(-2 * time.Minute)
+	check(0, 2*bytes, 0)
+	first.cache.Flight("a", cmd, time.Minute, now)
+	check(0, 2*bytes, 0) // Pending entries have no accounted size.
+	first.cache.Update("a", cmd, value)
+	check(bytes, 2*bytes, 1) // Collection leaves already expired entries alone.
+	first.cache.Flight("a", cmd, time.Minute, now.Add(time.Minute))
+	check(0, 2*bytes, 0) // The normal lookup removes the expired bytes.
+
+	first.cache.Update("a", cmd, value)
+	first.cache.Flight("b", cmd, time.Minute, now)
+	first.cache.Update("b", cmd, value)
+	check(bytes, 2*bytes, 1) // The second entry evicts the first.
+	first.cache.Delete([]RedisMessage{strmsg('+', "b")})
+	check(0, 2*bytes, 0)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			stats.Snapshot()
+		}
+	})
+	for range 100 {
+		first.cache.Flight("a", cmd, time.Minute, now)
+		first.cache.Update("a", cmd, value)
+		first.cache.Delete(nil)
+	}
+	wg.Wait()
+
+	first.cache.Flight("a", cmd, time.Minute, now)
+	first.cache.Update("a", cmd, value)
+	disconnected := make(chan struct{})
+	var once sync.Once
+	first.SetOnCloseHook(func(error) { once.Do(func() { close(disconnected) }) })
+	disconnectFirst()
+	select {
+	case <-disconnected:
+	case <-time.After(time.Second):
+		t.Fatal("pipe did not disconnect")
+	}
+	check(0, bytes, 0)
+
+	_, _, closeReplacement, _ := setup(t, options)
+	defer closeReplacement()
+	check(0, 2*bytes, 0)
+}
