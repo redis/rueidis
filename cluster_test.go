@@ -4316,6 +4316,97 @@ func TestClusterClientErr(t *testing.T) {
 		}
 	})
 
+	t.Run("slot moved to unknown endpoint", func(t *testing.T) {
+		// The old owner knows the slot moved but not the new owner's endpoint, so it answers "?".
+		newClient := func(t *testing.T) *clusterClient {
+			var slotsCalls int64
+			client, err := newClusterClient(
+				&ClientOption{InitAddress: []string{":0"}},
+				func(dst string, opt *ClientOption) conn {
+					if strings.HasPrefix(dst, "?") {
+						t.Errorf("dialed unknown endpoint %q", dst)
+					}
+					reply := func(cmd Completed) RedisResult {
+						if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+							if atomic.AddInt64(&slotsCalls, 1) == 1 {
+								return slotsResp // every slot on 127.0.0.1:0
+							}
+							return slotsMultiResp // slot 15495 now on 127.0.2.1:0
+						}
+						if dst == "127.0.0.1:0" {
+							return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+						}
+						return NewResult(strmsg('+', "OK"), nil)
+					}
+					return &mockConn{DoFn: reply, DoMultiFn: func(multi ...Completed) *redisresults {
+						ret := make([]RedisResult, len(multi))
+						for i, cmd := range multi {
+							ret[i] = reply(cmd)
+						}
+						return &redisresults{s: ret}
+					}}
+				},
+				newRetryer(defaultRetryDelayFn),
+			)
+			if err != nil {
+				t.Fatalf("unexpected err %v", err)
+			}
+			return client
+		}
+		// "a" hashes to slot 15495. SET is not retryable, but MOVED means it did not run.
+		client := newClient(t)
+		if err := client.Do(context.Background(), client.B().Set().Key("a").Value("1").Build()).Error(); err != nil {
+			t.Fatalf("Do: unexpected err %v", err)
+		}
+		client = newClient(t)
+		for _, r := range client.DoMulti(context.Background(), client.B().Set().Key("a").Value("1").Build()) {
+			if err := r.Error(); err != nil {
+				t.Fatalf("DoMulti: unexpected err %v", err)
+			}
+		}
+	})
+
+	t.Run("slot moved to unknown endpoint shares one refresh", func(t *testing.T) {
+		var slotsCalls int64
+		client, err := newClusterClient(
+			&ClientOption{InitAddress: []string{":0"}},
+			func(dst string, opt *ClientOption) conn {
+				return &mockConn{DoFn: func(cmd Completed) RedisResult {
+					if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+						if atomic.AddInt64(&slotsCalls, 1) == 1 {
+							return slotsResp
+						}
+						time.Sleep(20 * time.Millisecond) // keep the refresh in flight while others arrive
+						return slotsMultiResp
+					}
+					if dst == "127.0.0.1:0" {
+						return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+					}
+					return NewResult(strmsg('+', "OK"), nil)
+				}}
+			},
+			newRetryer(defaultRetryDelayFn),
+		)
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < 50; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := client.Do(context.Background(), client.B().Set().Key("a").Value("1").Build()).Error(); err != nil {
+					t.Errorf("unexpected err %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		// One refresh at init, then the 50 redirects share the in-flight refreshes.
+		if n := atomic.LoadInt64(&slotsCalls); n > 5 {
+			t.Fatalf("50 concurrent redirects caused %d topology refreshes", n)
+		}
+	})
+
 	t.Run("slot moved redirect once", func(t *testing.T) {
 		var count int64
 		client, err := newClusterClient(

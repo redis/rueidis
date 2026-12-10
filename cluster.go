@@ -807,7 +807,10 @@ process:
 		if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 			return resp
 		}
-		ncc := c.redirectOrNew(addr, cc, cmd.Slot(), mode)
+		ncc := c.redirectTarget(ctx, addr, cc, cmd.Slot(), mode)
+		if ncc == nil {
+			return resp
+		}
 	recover1:
 		resp = ncc.Do(ctx, cmd)
 		if resp.NonRedisError() == errConnExpired {
@@ -1023,8 +1026,8 @@ func (c *clusterClient) doresultfn(
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, cm, resp.Error())
-			} else {
-				nc = c.redirectOrNew(addr, cc, cm.Slot(), mode)
+			} else if nc = c.redirectTarget(ctx, addr, cc, cm.Slot(), mode); nc == nil {
+				continue // keep the MOVED reply
 			}
 			if hasInit && ei < i { // find out if there is a transaction block or not.
 				for mi = i; mi >= 0 && !isMulti(commands[mi]) && !isExec(commands[mi]); mi-- {
@@ -1324,7 +1327,10 @@ process:
 		if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 			return resp
 		}
-		ncc := c.redirectOrNew(addr, cc, cmd.Slot(), mode)
+		ncc := c.redirectTarget(ctx, addr, cc, cmd.Slot(), mode)
+		if ncc == nil {
+			return resp
+		}
 	recover:
 		resp = ncc.DoCache(ctx, cmd, ttl)
 		if resp.NonRedisError() == errConnExpired {
@@ -1600,8 +1606,8 @@ func (c *clusterClient) resultcachefn(
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, Completed(cm.Cmd), resp.Error())
-			} else {
-				nc = c.redirectOrNew(addr, cc, cm.Cmd.Slot(), mode)
+			} else if nc = c.redirectTarget(ctx, addr, cc, cm.Cmd.Slot(), mode); nc == nil {
+				continue // keep the MOVED reply
 			}
 			mu.Lock()
 			if mode != RedirectRetry {
@@ -1885,6 +1891,10 @@ func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context) (addr
 			} else if err.IsClusterDown() || err.IsTryAgain() || err.IsLoading() {
 				mode = RedirectRetry
 			}
+			if mode == RedirectAsk && isUnknownEndpoint(addr) {
+				// The importing node's endpoint is unknown; retry after the topology refresh.
+				addr, mode = "", RedirectRetry
+			}
 		} else if ctx.Err() == nil {
 			mode = RedirectRetry
 		}
@@ -1893,6 +1903,29 @@ func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context) (addr
 		}
 	}
 	return
+}
+
+// redirectTarget returns the conn a redirect points to. A MOVED target that Redis sent as "?"
+// (it does not know the node's endpoint) is resolved by refreshing the topology and picking the
+// slot's owner from it. MOVED means the command did not run, so sending it there is safe.
+// It returns nil when the fresh topology still has no other owner for the slot.
+func (c *clusterClient) redirectTarget(ctx context.Context, addr string, prev conn, slot uint16, mode RedirectMode) conn {
+	if mode != RedirectMove || !isUnknownEndpoint(addr) {
+		return c.redirectOrNew(addr, prev, slot, mode)
+	}
+	if err := c.refresh(ctx); err != nil {
+		return nil
+	}
+	if p := c._pick(slot, false); p != nil && p != prev {
+		return p
+	}
+	return nil
+}
+
+// isUnknownEndpoint reports a redirect target that Redis sent as "?", meaning it does not know the node's endpoint.
+func isUnknownEndpoint(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && host == "?"
 }
 
 func (c *clusterClient) isClosingRedirect(resp RedisResult) bool {
