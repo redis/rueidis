@@ -4316,6 +4316,39 @@ func TestClusterClientErr(t *testing.T) {
 		}
 	})
 
+	t.Run("refresh prefers a complete reply over a faster partial one", func(t *testing.T) {
+		partial := NewResult(slicemsg('*', []RedisMessage{
+			slicemsg('*', []RedisMessage{
+				{typ: ':', intlen: 0},
+				{typ: ':', intlen: 8192},
+				slicemsg('*', []RedisMessage{strmsg('+', "127.0.0.1"), {typ: ':', intlen: 0}, strmsg('+', "")}),
+			}),
+		}), nil)
+		client, err := newClusterClient(
+			&ClientOption{InitAddress: []string{":0", ":1"}},
+			func(dst string, opt *ClientOption) conn {
+				return &mockConn{DoFn: func(cmd Completed) RedisResult {
+					if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+						if dst == ":0" {
+							return partial // a stale node answers first
+						}
+						time.Sleep(30 * time.Millisecond)
+						return slotsMultiResp
+					}
+					return NewResult(strmsg('+', dst), nil)
+				}}
+			},
+			newRetryer(defaultRetryDelayFn),
+		)
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		// "a" hashes to slot 15495, which only the complete reply covers.
+		if v, err := client.Do(context.Background(), client.B().Get().Key("a").Build()).ToString(); err != nil || v != "127.0.2.1:0" {
+			t.Fatalf("unexpected resp %v %v", v, err)
+		}
+	})
+
 	t.Run("slot moved redirect once", func(t *testing.T) {
 		var count int64
 		client, err := newClusterClient(
