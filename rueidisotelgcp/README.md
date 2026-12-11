@@ -149,6 +149,41 @@ The Telemetry API stores OTLP metrics in Google Cloud Managed Service for Promet
 - `redis.instance` is there only with `MemorystoreInstance`. In PromQL, a label name with a dot is quoted: `{"redis.instance"="my-instance"}`.
 - The resource attributes that aren't labels, such as `cloud.platform`, go to the `target_info` metric.
 
+## Dashboard
+
+[`dashboards`](dashboards) holds a ready-made Cloud Monitoring dashboard for rueidis and Memorystore: 12 charts in 5 rows, with two drop-downs to choose the service and the Memorystore instance.
+
+| Row | Charts |
+|---|---|
+| 1 | Server cache hit ratio (Memorystore's keyspace hits); client-side cache hit ratio (`DoCache`), per service |
+| 2 | Command latency p50, p95 and p99; command latency p99, per command |
+| 3 | Commands per second and command errors per second, per command |
+| 4 | Open connections, per running copy; new connections per second; connection time p99 |
+| 5 | Memorystore CPU utilization, memory utilization and connected clients |
+
+- **Service** filters on `job`, the service name.
+- **Memorystore instance** filters Memorystore's own metrics by instance ID, and rueidis's metrics by `redis.instance`. Set `MemorystoreInstance` to the instance ID, so rueidis's charts follow the same choice. Applications that don't set it show up only while no instance is selected.
+- The client-side cache chart stays empty unless the application uses `DoCache`.
+- Memorystore's own metrics arrive about five minutes later than rueidis's.
+
+`rueidis-client.json` is the dashboard, and `main.tf` installs the same file with Terraform. Install it in one of three ways:
+
+- **Console:** create a dashboard, open its JSON editor, and paste the file.
+- **gcloud:**
+
+  ```bash
+  gcloud monitoring dashboards create --config-from-file=dashboards/rueidis-client.json --project=PROJECT_ID
+  ```
+
+- **Terraform,** from the `dashboards` directory:
+
+  ```bash
+  terraform init
+  terraform apply -var project_id=PROJECT_ID
+  ```
+
+Installing it needs `roles/monitoring.dashboardEditor`; viewing it needs `roles/monitoring.viewer`.
+
 ## Logs and traces
 
 The package sends no logs. To show an application's logs with its traces in Cloud Logging, write structured JSON logs with these fields, taking the IDs from `trace.SpanContextFromContext(ctx)`:
