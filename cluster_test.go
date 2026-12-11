@@ -12941,28 +12941,32 @@ func TestClusterRefreshConfirmsDroppedSlots(t *testing.T) {
 		f.set(lower)
 		done := make(chan error, 1)
 		go func() { done <- c.refresh(context.Background()) }()
-		time.Sleep(noSlotRetryInterval / 4)
-		if err := set(c); err != nil || f.sentTo(oldPrimary) != 1 {
-			t.Fatalf("expected the current route to serve while the drop is confirmed, got err=%v old=%d", err, f.sentTo(oldPrimary))
+		// The drop outlasts several rechecks; the current route keeps serving throughout.
+		for i := int32(1); i <= 3; i++ {
+			time.Sleep(noSlotRetryInterval)
+			if err := set(c); err != nil || f.sentTo(oldPrimary) != i {
+				t.Fatalf("expected the current route to serve while the drop lasts, got err=%v old=%d", err, f.sentTo(oldPrimary))
+			}
 		}
 		f.set(lower, upper("127.0.0.2", 7002))
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 		if err := set(c); err != nil || f.sentTo(newPrimary) != 1 {
-			t.Fatalf("expected the new primary after the confirming refresh, got err=%v new=%d", err, f.sentTo(newPrimary))
+			t.Fatalf("expected the new primary once the shard is back, got err=%v new=%d", err, f.sentTo(newPrimary))
 		}
 	})
 
 	t.Run("a confirmed drop is applied", func(t *testing.T) {
 		f, c := setup(t)
+		c.droppedSlotsWait = 3 * noSlotRetryInterval
 		f.set(lower)
 		start := time.Now()
 		if err := c.refresh(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if elapsed := time.Since(start); elapsed < noSlotRetryInterval {
-			t.Fatalf("expected the drop to be confirmed after %v, applied after %v", noSlotRetryInterval, elapsed)
+		if elapsed := time.Since(start); elapsed < c.droppedSlotsWait {
+			t.Fatalf("expected the drop to be applied after %v, applied after %v", c.droppedSlotsWait, elapsed)
 		}
 		start = time.Now()
 		if err := set(c); err != ErrNoSlot {
