@@ -347,8 +347,19 @@ func (c *clusterClient) _refresh() (err error) {
 		}
 	}
 	// Shards without an online primary serve reads from their online replicas.
-	// Writes are never routed to them; their slots stay empty in wslots.
-	if c.opt.SendToReplicas != nil && len(replicaGroups) > 0 {
+	// Writes are never routed to them; their slots stay empty in wslots, unless the client is ReplicaOnly.
+	if c.opt.ReplicaOnly && c.opt.SendToReplicas == nil {
+		for _, g := range replicaGroups {
+			prepareNodes(g.nodes)
+			for _, slot := range g.slots {
+				for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
+					if wslots[i] == nil {
+						wslots[i] = g.nodes[util.FastRand(len(g.nodes))].conn
+					}
+				}
+			}
+		}
+	} else if c.opt.SendToReplicas != nil && len(replicaGroups) > 0 {
 		if len(rslots) == 0 {
 			rslots = make([][]NodeInfo, 16384)
 		}

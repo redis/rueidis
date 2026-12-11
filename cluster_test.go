@@ -12700,8 +12700,9 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 
 	t.Run("reads go to the online replica", func(t *testing.T) {
 		for name, opt := range map[string]ClientOption{
-			"ReplicaSelector":  {SendToReplicas: readOnly, DisableRetry: true},
-			"ReadNodeSelector": {SendToReplicas: readOnly, DisableRetry: true, ReadNodeSelector: func(uint16, []NodeInfo) int { return 0 }},
+			"ReplicaSelector":              {SendToReplicas: readOnly, DisableRetry: true},
+			"ReplicaSelector out of range": {SendToReplicas: readOnly, DisableRetry: true, ReplicaSelector: func(uint16, []NodeInfo) int { return -1 }},
+			"ReadNodeSelector":             {SendToReplicas: readOnly, DisableRetry: true, ReadNodeSelector: func(uint16, []NodeInfo) int { return 0 }},
 		} {
 			t.Run(name, func(t *testing.T) {
 				f := &noPrimaryCluster{}
@@ -12717,6 +12718,18 @@ func TestClusterClientShardWithoutPrimary(t *testing.T) {
 					t.Fatalf("expected only the read on the replica, got %d commands", n)
 				}
 			})
+		}
+	})
+
+	t.Run("ReplicaOnly commands go to the online replica", func(t *testing.T) {
+		f := &noPrimaryCluster{}
+		f.set(noPrimary)
+		c := f.client(t, ClientOption{ReplicaOnly: true, DisableRetry: true})
+		if v, err := c.Do(ctx, c.B().Get().Key("a").Build()).ToString(); err != nil || v != newPrimary {
+			t.Fatalf("expected read from replica %s, got %v %v", newPrimary, v, err)
+		}
+		if n := f.sentTo(newPrimary); n != 1 {
+			t.Fatalf("expected the read on the replica, got %d commands", n)
 		}
 	})
 

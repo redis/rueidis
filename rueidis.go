@@ -134,7 +134,8 @@ type ClientOption struct {
 	// ReplicaSelector selects a replica node when `SendToReplicas` returns true.
 	// If the function is set, the client will send the selected command to the replica node.
 	// The Returned value is the index of the replica node in the replica slice.
-	// If the returned value is out of range, the primary node will be selected.
+	// If the returned value is out of range, the primary node will be selected,
+	// or the first replica while the shard has no online primary.
 	// If the primary node does not have any replica, the primary node will be selected
 	// and the function will not be called.
 	// Currently only used for a cluster client.
