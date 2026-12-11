@@ -41,6 +41,8 @@ type clusterClient struct {
 	cmd          Builder
 	retry        bool
 	hasLftm      bool
+
+	droppedSlotsWait time.Duration // how long a refresh keeps routes that every reply drops
 }
 
 // NOTE: connrole and conn must be initialized at the same time
@@ -64,6 +66,8 @@ func newClusterClient(opt *ClientOption, connFn connFn, retryer retryHandler) (*
 		retryHandler: retryer,
 		stopCh:       make(chan struct{}),
 		hasLftm:      opt.ConnLifetime > 0,
+
+		droppedSlotsWait: defaultDroppedSlotsWait,
 	}
 
 	if opt.ReplicaOnly && opt.SendToReplicas != nil {
@@ -236,12 +240,28 @@ func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clustersl
 
 func (c *clusterClient) _refresh() (err error) {
 	batchDelay := c.clusterRefreshBatchDelay()
-	result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
-	if err != nil {
-		return err
+	var groups map[string]group
+	var replicaGroups []group
+	deadline := time.Now().Add(c.droppedSlotsWait)
+	for {
+		result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
+		if err != nil {
+			return err
+		}
+		groups, replicaGroups = result.parse(c.opt.TLSConfig != nil)
+		// During a manual failover a shard can drop out of every node's reply for seconds.
+		// While a reply drops routed slots, keep the current routes and refresh again, up to droppedSlotsWait.
+		if !c.dropsRoutedSlots(groups, replicaGroups) || !time.Now().Before(deadline) {
+			break
+		}
+		timer := time.NewTimer(noSlotRetryInterval)
+		select {
+		case <-timer.C:
+		case <-c.stopCh:
+			timer.Stop()
+			return ErrClosing
+		}
 	}
-
-	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
@@ -686,6 +706,10 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 // noSlotRetryInterval is the pause between topology refreshes while waiting for a primary.
 const noSlotRetryInterval = 100 * time.Millisecond
 
+// defaultDroppedSlotsWait bounds how long a refresh waits for dropped slots to come back.
+// The longest drop measured during CLUSTER FAILOVER (Redis 8.4, cluster-node-timeout 5s) was 3.1s.
+const defaultDroppedSlotsWait = 10 * time.Second
+
 // waitForPrimary pauses before the next refresh when every slot without a route belongs to a
 // shard that has no online primary yet. Nothing has been sent at this point.
 func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, slots ...uint16) error {
@@ -714,6 +738,32 @@ func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, 
 		return ErrClosing
 	}
 	return nil
+}
+
+// dropsRoutedSlots reports whether a slot with a primary today is advertised by none of the groups.
+func (c *clusterClient) dropsRoutedSlots(groups map[string]group, replicaGroups []group) bool {
+	var advertised [16384]bool
+	mark := func(g group) {
+		for _, r := range g.slots {
+			for i := max(r[0], 0); i <= r[1] && i < 16384; i++ {
+				advertised[i] = true
+			}
+		}
+	}
+	for _, g := range groups {
+		mark(g)
+	}
+	for _, g := range replicaGroups {
+		mark(g)
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for i := range c.wslots {
+		if c.wslots[i] != nil && !advertised[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
