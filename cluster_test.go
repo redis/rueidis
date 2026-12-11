@@ -4043,7 +4043,14 @@ func TestClusterClient_SendPrimaryNodeOnlyButOneSlotAssigned(t *testing.T) {
 	})
 }
 
+// isMoved reports whether a Redis error is a MOVED redirect.
+//
 //gocyclo:ignore
+func isMoved(err *RedisError) bool {
+	_, moved := err.IsMoved()
+	return moved
+}
+
 func TestClusterClientErr(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 
@@ -4344,6 +4351,14 @@ func TestClusterClientErr(t *testing.T) {
 							ret[i] = reply(cmd)
 						}
 						return &redisresults{s: ret}
+					}, DoCacheFn: func(cmd Cacheable, ttl time.Duration) RedisResult {
+						return reply(Completed(cmd))
+					}, DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+						ret := make([]RedisResult, len(multi))
+						for i, cmd := range multi {
+							ret[i] = reply(Completed(cmd.Cmd))
+						}
+						return &redisresults{s: ret}
 					}}
 				},
 				newRetryer(defaultRetryDelayFn),
@@ -4363,6 +4378,72 @@ func TestClusterClientErr(t *testing.T) {
 			if err := r.Error(); err != nil {
 				t.Fatalf("DoMulti: unexpected err %v", err)
 			}
+		}
+		client = newClient(t)
+		if err := client.DoCache(context.Background(), client.B().Get().Key("a").Cache(), time.Second).Error(); err != nil {
+			t.Fatalf("DoCache: unexpected err %v", err)
+		}
+		client = newClient(t)
+		for _, r := range client.DoMultiCache(context.Background(), CT(client.B().Get().Key("a").Cache(), time.Second)) {
+			if err := r.Error(); err != nil {
+				t.Fatalf("DoMultiCache: unexpected err %v", err)
+			}
+		}
+	})
+
+	t.Run("slot moved to unknown endpoint without a new owner keeps the MOVED reply", func(t *testing.T) {
+		client, err := newClusterClient(
+			&ClientOption{InitAddress: []string{":0"}},
+			func(dst string, opt *ClientOption) conn {
+				if strings.HasPrefix(dst, "?") {
+					t.Errorf("dialed unknown endpoint %q", dst)
+				}
+				return &mockConn{DoFn: func(cmd Completed) RedisResult {
+					if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+						return slotsResp // the topology still names the old owner
+					}
+					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+				}}
+			},
+			newRetryer(defaultRetryDelayFn),
+		)
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		err = client.Do(context.Background(), client.B().Set().Key("a").Value("1").Build()).Error()
+		if ret, ok := IsRedisErr(err); !ok || !isMoved(ret) {
+			t.Fatalf("want the MOVED reply, got %v", err)
+		}
+	})
+
+	t.Run("ask to unknown endpoint retries after refresh", func(t *testing.T) {
+		var slotsCalls int64
+		client, err := newClusterClient(
+			&ClientOption{InitAddress: []string{":0"}},
+			func(dst string, opt *ClientOption) conn {
+				if strings.HasPrefix(dst, "?") {
+					t.Errorf("dialed unknown endpoint %q", dst)
+				}
+				return &mockConn{DoFn: func(cmd Completed) RedisResult {
+					if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+						if atomic.AddInt64(&slotsCalls, 1) == 1 {
+							return slotsResp
+						}
+						return slotsMultiResp
+					}
+					if dst == "127.0.0.1:0" {
+						return NewResult(strmsg('-', "ASK 15495 ?:6379"), nil)
+					}
+					return NewResult(strmsg('+', "OK"), nil)
+				}}
+			},
+			newRetryer(defaultRetryDelayFn),
+		)
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		if err := client.Do(context.Background(), client.B().Get().Key("a").Build()).Error(); err != nil {
+			t.Fatalf("unexpected err %v", err)
 		}
 	})
 
