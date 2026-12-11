@@ -474,24 +474,60 @@ func (c *clusterClient) clusterRefreshConns() []conn {
 func (c *clusterClient) refreshConns(pending []conn, batchDelay time.Duration) (result clusterslots, err error) {
 	results := make(chan clusterslots, len(pending))
 	preferShards := c.opt.ClusterOption.PreferClusterShards
+	tls := c.opt.TLSConfig != nil
+	var best clusterslots
+	bestCovered, inflight := -1, 0
 	for i := 0; i < len(pending); i++ {
 		if i&3 == 0 { // batch CLUSTER SLOTS/CLUSTER SHARDS for every 4 connections
+			if bestCovered >= 0 {
+				// An incomplete reply is in hand and the batch is drained; take the most complete one.
+				break
+			}
 			if i > 0 && batchDelay > 0 {
 				time.Sleep(batchDelay)
 			}
 			for j := i; j < i+4 && j < len(pending); j++ {
+				inflight++
 				go func(c conn, timeout time.Duration, preferShards bool) {
 					results <- getClusterSlots(c, timeout, preferShards)
 				}(pending[j], c.opt.ConnWriteTimeout, preferShards)
 			}
 		}
 		result = <-results
+		inflight--
 		err = result.reply.Error()
-		if len(result.reply.val.values()) != 0 {
+		if len(result.reply.val.values()) == 0 {
+			continue
+		}
+		covered := servedSlots(result, tls)
+		if covered == 16384 {
+			return result, err
+		}
+		// A node with an older view, such as a primary that was just demoted, may answer
+		// first. Wait for the replies already requested and keep the most complete one.
+		if covered > bestCovered {
+			best, bestCovered = result, covered
+		}
+		if inflight == 0 {
 			break
 		}
 	}
+	if bestCovered >= 0 {
+		return best, best.reply.Error()
+	}
 	return result, err
+}
+
+// servedSlots counts the slots that have an online primary in a topology reply.
+func servedSlots(s clusterslots, tls bool) int {
+	groups, _ := s.parse(tls)
+	n := 0
+	for _, g := range groups {
+		for _, r := range g.slots {
+			n += int(r[1] - r[0] + 1)
+		}
+	}
+	return n
 }
 
 func (c *clusterClient) single() (conn conn) {
