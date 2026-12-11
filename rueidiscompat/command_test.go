@@ -711,6 +711,14 @@ func testCmd(resp3 bool) {
 		Expect(tm2).To(BeTemporally("==", tm))
 	})
 
+	It("allows to set custom error", func() {
+		e := errors.New("custom error")
+		cmd := Cmd{}
+		cmd.SetErr(e)
+		_, err := cmd.Result()
+		Expect(err).To(Equal(e))
+	})
+
 	It("InfoMap", func() {
 		cmd := adapter.InfoMap(ctx)
 		Expect(cmd.Err()).NotTo(HaveOccurred())
