@@ -12910,6 +12910,70 @@ func TestClusterNoSlotRefreshReturnsError(t *testing.T) {
 	}
 }
 
+func TestClusterRefreshConfirmsDroppedSlots(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	const (
+		oldPrimary = "127.0.0.1:7001"
+		newPrimary = "127.0.0.2:7002"
+	)
+	lower := testShard([][2]int64{{0, 8191}}, testShardNode{endpoint: "127.0.0.10", role: "master", health: "online", port: 7010})
+	upper := func(endpoint string, port int64) RedisMessage {
+		return testShard([][2]int64{{8192, 16383}}, testShardNode{endpoint: endpoint, role: "master", health: "online", port: port})
+	}
+	setup := func(t *testing.T) (*noPrimaryCluster, *clusterClient) {
+		f := &noPrimaryCluster{}
+		f.set(lower, upper("127.0.0.1", 7001))
+		c := f.client(t, ClientOption{})
+		if err := c.refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return f, c
+	}
+	set := func(c *clusterClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return c.Do(ctx, c.B().Set().Key("a").Value("1").Build()).Error()
+	}
+
+	t.Run("a drop that heals is never applied", func(t *testing.T) {
+		f, c := setup(t)
+		// The failover window: no node advertises the shard that owns 8192-16383.
+		f.set(lower)
+		done := make(chan error, 1)
+		go func() { done <- c.refresh(context.Background()) }()
+		time.Sleep(noSlotRetryInterval / 4)
+		if err := set(c); err != nil || f.sentTo(oldPrimary) != 1 {
+			t.Fatalf("expected the current route to serve while the drop is confirmed, got err=%v old=%d", err, f.sentTo(oldPrimary))
+		}
+		f.set(lower, upper("127.0.0.2", 7002))
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := set(c); err != nil || f.sentTo(newPrimary) != 1 {
+			t.Fatalf("expected the new primary after the confirming refresh, got err=%v new=%d", err, f.sentTo(newPrimary))
+		}
+	})
+
+	t.Run("a confirmed drop is applied", func(t *testing.T) {
+		f, c := setup(t)
+		f.set(lower)
+		start := time.Now()
+		if err := c.refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < noSlotRetryInterval {
+			t.Fatalf("expected the drop to be confirmed after %v, applied after %v", noSlotRetryInterval, elapsed)
+		}
+		start = time.Now()
+		if err := set(c); err != ErrNoSlot {
+			t.Fatalf("expected ErrNoSlot once the drop is applied, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= noSlotRetryInterval {
+			t.Fatalf("expected an applied drop to fail fast, took %v", elapsed)
+		}
+	})
+}
+
 func TestClusterWaitForPrimaryRepicksPublishedRoute(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	pickers := map[string]func(*clusterClient) bool{

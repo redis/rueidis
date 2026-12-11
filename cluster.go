@@ -236,12 +236,27 @@ func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clustersl
 
 func (c *clusterClient) _refresh() (err error) {
 	batchDelay := c.clusterRefreshBatchDelay()
-	result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
-	if err != nil {
-		return err
+	var groups map[string]group
+	var replicaGroups []group
+	for confirm := true; ; confirm = false {
+		result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
+		if err != nil {
+			return err
+		}
+		groups, replicaGroups = result.parse(c.opt.TLSConfig != nil)
+		// A shard can drop out of every node's reply for a few milliseconds during a manual failover.
+		// Confirm a reply that drops routed slots with a second refresh; the current routes serve meanwhile.
+		if !confirm || !c.dropsRoutedSlots(groups, replicaGroups) {
+			break
+		}
+		timer := time.NewTimer(noSlotRetryInterval)
+		select {
+		case <-timer.C:
+		case <-c.stopCh:
+			timer.Stop()
+			return ErrClosing
+		}
 	}
-
-	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
@@ -714,6 +729,32 @@ func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, 
 		return ErrClosing
 	}
 	return nil
+}
+
+// dropsRoutedSlots reports whether a slot with a primary today is advertised by none of the groups.
+func (c *clusterClient) dropsRoutedSlots(groups map[string]group, replicaGroups []group) bool {
+	var advertised [16384]bool
+	mark := func(g group) {
+		for _, r := range g.slots {
+			for i := max(r[0], 0); i <= r[1] && i < 16384; i++ {
+				advertised[i] = true
+			}
+		}
+	}
+	for _, g := range groups {
+		mark(g)
+	}
+	for _, g := range replicaGroups {
+		mark(g)
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for i := range c.wslots {
+		if c.wslots[i] != nil && !advertised[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
