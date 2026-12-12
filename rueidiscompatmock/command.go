@@ -851,6 +851,25 @@ func (e *ExpectedXAutoClaim) SetErr(err error) {
 	e.exp.setErr(err)
 }
 
+type ExpectedXAutoClaimWithDeleted struct{ exp *expectation }
+
+func (e *ExpectedXAutoClaimWithDeleted) SetVal(messages []rueidiscompat.XMessage, start string, deletedIDs []string) {
+	deleted := make([]rueidis.RedisMessage, 0, len(deletedIDs))
+	for _, id := range deletedIDs {
+		deleted = append(deleted, mock.RedisString(id))
+	}
+	e.exp.resultSet = true
+	e.exp.result = mock.Result(mock.RedisArray(
+		mock.RedisString(start),
+		xMessagesRedisArray(messages),
+		mock.RedisArray(deleted...),
+	))
+}
+
+func (e *ExpectedXAutoClaimWithDeleted) SetErr(err error) {
+	e.exp.setErr(err)
+}
+
 type ExpectedXAutoClaimJustID struct{ exp *expectation }
 
 func (e *ExpectedXAutoClaimJustID) SetVal(ids []string, start string) {

@@ -27,8 +27,10 @@
 package rueidiscompat
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -38,6 +40,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/redis/rueidis"
 	"github.com/redis/rueidis/mock"
+	"go.uber.org/mock/gomock"
 )
 
 var _ = Describe("Commands", func() {
@@ -2120,5 +2123,209 @@ func TestCacheHitFromCachedResult(t *testing.T) {
 	}
 	if !newSliceCmd(cached(mock.RedisArray(mock.RedisArray(mock.RedisString("a")))), true).IsCacheHit() {
 		t.Error("SliceCmd (JSONObjKeys): expected IsCacheHit to be true")
+	}
+}
+
+type scanBinaryTarget struct {
+	raw string
+}
+
+func (b *scanBinaryTarget) UnmarshalBinary(data []byte) error {
+	b.raw = string(data)
+	return nil
+}
+
+func TestStringCmdScan(t *testing.T) {
+	ok := func(val string) *StringCmd { return &StringCmd{baseCmd[string]{val: val}} }
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var s string
+	check(ok("hello").Scan(&s))
+	var b []byte
+	check(ok("hello").Scan(&b))
+	var i int
+	check(ok("-42").Scan(&i))
+	var i8 int8
+	check(ok("-8").Scan(&i8))
+	var i16 int16
+	check(ok("-16").Scan(&i16))
+	var i32 int32
+	check(ok("-32").Scan(&i32))
+	var i64 int64
+	check(ok("-64").Scan(&i64))
+	var u uint
+	check(ok("7").Scan(&u))
+	var u8 uint8
+	check(ok("8").Scan(&u8))
+	var u16 uint16
+	check(ok("16").Scan(&u16))
+	var u32 uint32
+	check(ok("32").Scan(&u32))
+	var u64 uint64
+	check(ok("18446744073709551615").Scan(&u64))
+	var f32 float32
+	check(ok("1.5").Scan(&f32))
+	var f64 float64
+	check(ok("2.25").Scan(&f64))
+	var yes, no bool
+	check(ok("1").Scan(&yes))
+	check(ok("0").Scan(&no))
+	var tm time.Time
+	check(ok("2006-01-02T15:04:05.999999999Z").Scan(&tm))
+	var d time.Duration
+	check(ok("1500").Scan(&d))
+	var bin scanBinaryTarget
+	check(ok("payload").Scan(&bin))
+	var ip net.IP
+	origIP := net.ParseIP("192.168.1.1")
+	check(ok(str(origIP)).Scan(&ip))
+	if s != "hello" || string(b) != "hello" || i != -42 || i8 != -8 || i16 != -16 || i32 != -32 || i64 != -64 ||
+		u != 7 || u8 != 8 || u16 != 16 || u32 != 32 || u64 != 18446744073709551615 ||
+		f32 != 1.5 || f64 != 2.25 || !yes || no || !tm.Equal(time.Date(2006, 1, 2, 15, 4, 5, 999999999, time.UTC)) ||
+		d != 1500 || bin.raw != "payload" || !ip.Equal(origIP) {
+		t.Fatalf("unexpected values: %q %q %d %d %d %d %d %d %d %d %d %d %v %v %v %v %v %v %q %v",
+			s, b, i, i8, i16, i32, i64, u, u8, u16, u32, u64, f32, f64, yes, no, tm, d, bin.raw, ip)
+	}
+
+	for _, target := range []any{&i, &i8, &i16, &i32, &i64, &u, &u8, &u16, &u32, &u64, &f32, &f64, &tm, &d} {
+		if err := ok("not-a-number").Scan(target); err == nil {
+			t.Fatalf("expected parse error for %T", target)
+		}
+	}
+	if err := ok("x").Scan(nil); err == nil || err.Error() != "redis: Scan(nil)" {
+		t.Fatalf("unexpected error for nil: %v", err)
+	}
+	var c complex64
+	if err := ok("1").Scan(&c); err == nil || err.Error() != "redis: can't unmarshal *complex64 (consider implementing BinaryUnmarshaler)" {
+		t.Fatalf("unexpected error for an unsupported type: %v", err)
+	}
+	failed := &StringCmd{}
+	failed.SetErr(errors.New("boom"))
+	if err := failed.Scan(&s); err == nil || err.Error() != "boom" {
+		t.Fatalf("expected the command error, got %v", err)
+	}
+}
+
+func TestXAutoClaimWithDeletedCmd(t *testing.T) {
+	msgEntry := mock.RedisArray(
+		mock.RedisString("1-0"),
+		mock.RedisArray(mock.RedisString("k"), mock.RedisString("v")),
+	)
+	cmd := newXAutoClaimWithDeletedCmd(mock.Result(mock.RedisArray(
+		mock.RedisString("2-0"),
+		mock.RedisArray(msgEntry),
+		mock.RedisArray(mock.RedisString("0-1")),
+	)))
+	msgs, start, deleted, err := cmd.Result()
+	if err != nil || start != "2-0" || len(msgs) != 1 || msgs[0].ID != "1-0" || !reflect.DeepEqual(deleted, []string{"0-1"}) {
+		t.Fatalf("unexpected 3-element result: msgs=%v start=%q deleted=%v err=%v", msgs, start, deleted, err)
+	}
+	vMsgs, vStart, vDeleted := cmd.Val()
+	if cmd.Err() != nil || vStart != "2-0" || len(vMsgs) != 1 || !reflect.DeepEqual(vDeleted, []string{"0-1"}) {
+		t.Fatalf("unexpected Val/Err: %v %q %v %v", vMsgs, vStart, vDeleted, cmd.Err())
+	}
+
+	// 2-element reply (pre-7.0 servers without deleted IDs array)
+	cmd2 := newXAutoClaimWithDeletedCmd(mock.Result(mock.RedisArray(
+		mock.RedisString("0-0"),
+		mock.RedisArray(),
+	)))
+	if _, s, del, err := cmd2.Result(); err != nil || s != "0-0" || len(del) != 0 {
+		t.Fatalf("unexpected 2-element result: start=%q del=%v err=%v", s, del, err)
+	}
+
+	// SetVal
+	var manual XAutoClaimWithDeletedCmd
+	manual.SetVal([]XMessage{{ID: "9-0"}}, "10-0", []string{"8-0"})
+	if m, s, d := manual.Val(); len(m) != 1 || m[0].ID != "9-0" || s != "10-0" || !reflect.DeepEqual(d, []string{"8-0"}) {
+		t.Fatalf("unexpected SetVal result: %v %q %v", m, s, d)
+	}
+
+	// Error branches
+	for name, res := range map[string]rueidis.RedisResult{
+		"result-err":  mock.ErrorResult(errors.New("boom")),
+		"short-array": mock.Result(mock.RedisArray(mock.RedisString("0-0"))),
+		"bad-start":   mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisArray())),
+		"bad-range":   mock.Result(mock.RedisArray(mock.RedisString("0-0"), mock.RedisString("not-a-range"))),
+		"bad-deleted": mock.Result(mock.RedisArray(mock.RedisString("0-0"), mock.RedisArray(), mock.RedisInt64(1))),
+	} {
+		if err := newXAutoClaimWithDeletedCmd(res).Err(); err == nil {
+			t.Fatalf("case %s: expected error", name)
+		}
+	}
+}
+
+func TestPR244AdapterBranches(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	c := context.Background()
+	m := mock.NewClient(ctrl)
+	p := newPipeline(m)
+	p.SetIFEQ(c, "k", "v", "old", 0)
+	p.SetIFEQ(c, "k", "v", "old", KeepTTL)
+	p.SetIFEQ(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFEQ(c, "k", "v", "old", 2*time.Second)
+	p.SetIFEQGet(c, "k", "v", "old", 0)
+	p.SetIFEQGet(c, "k", "v", "old", KeepTTL)
+	p.SetIFEQGet(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFEQGet(c, "k", "v", "old", 2*time.Second)
+	p.SetArgs(c, "k", "v", SetArgs{Mode: "IFEQ", MatchValue: ""})
+	p.XAutoClaimWithDeleted(c, XAutoClaimArgs{Stream: "s", Group: "g", Consumer: "c", Start: "-"})
+	p.XAutoClaimWithDeleted(c, XAutoClaimArgs{Stream: "s", Group: "g", Consumer: "c", Start: "-", Count: 5})
+
+	want := [][]string{
+		{"SET", "k", "v", "IFEQ", "old"},
+		{"SET", "k", "v", "IFEQ", "old", "KEEPTTL"},
+		{"SET", "k", "v", "IFEQ", "old", "PX", "500"},
+		{"SET", "k", "v", "IFEQ", "old", "EX", "2"},
+		{"SET", "k", "v", "IFEQ", "old", "GET"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "KEEPTTL"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "PX", "500"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "EX", "2"},
+		{"SET", "k", "v", "IFEQ", ""},
+		{"XAUTOCLAIM", "s", "g", "c", "0", "-"},
+		{"XAUTOCLAIM", "s", "g", "c", "0", "-", "COUNT", "5"},
+	}
+	got := p.comp.client.(*proxy).cmds
+	if len(got) != len(want) {
+		t.Fatalf("got %d cmds, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i].Commands(), want[i]) {
+			t.Fatalf("cmd[%d] = %v, want %v", i, got[i].Commands(), want[i])
+		}
+	}
+
+	// Mutating a net.IP slice after queueing in a pipeline must not change the queued command bytes.
+	ip := net.IP{192, 168, 1, 1}
+	p.Set(c, "ip", ip, 0)
+	ip[3] = 2
+	ipCmd := p.comp.client.(*proxy).cmds[len(p.comp.client.(*proxy).cmds)-1].Commands()
+	if wantIP := []string{"SET", "ip", string(net.IP{192, 168, 1, 1})}; !reflect.DeepEqual(ipCmd, wantIP) {
+		t.Fatalf("queued net.IP command mutated: got %x, want %x", ipCmd[2], wantIP[2])
+	}
+
+	// SetArgs with Mode "IFEQ" and nil MatchValue must reject instead of sending "IFEQ GET".
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic for SetArgs Mode IFEQ with nil MatchValue")
+			}
+		}()
+		p.SetArgs(c, "k", "v", SetArgs{Mode: "IFEQ", MatchValue: nil, Get: true})
+	}()
+
+	// GetToBuffer transport error reports 0 bytes and the underlying error.
+	streamErr := errors.New("stream closed")
+	m.EXPECT().DoStream(c, mock.Match("GET", "k")).Return(mock.RedisResultStreamError(streamErr))
+	comp := NewAdapter(m)
+	gb := comp.GetToBuffer(c, "k", make([]byte, 8))
+	if n, err := gb.Result(); n != 0 || !errors.Is(err, streamErr) {
+		t.Fatalf("GetToBuffer stream error = (%d, %v), want (0, %v)", n, err, streamErr)
 	}
 }

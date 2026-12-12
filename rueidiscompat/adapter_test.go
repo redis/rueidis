@@ -1108,6 +1108,16 @@ func testAdapter(resp3 bool) {
 			Expect(pttl.Val()).To(BeNumerically("~", expiration, 100*time.Millisecond))
 		})
 
+		It("should PExpireAt beyond the nanosecond timestamp range", func() {
+			skipBeforeServerVersion(adapter, "7.2", "7.0", "PEXPIRETIME")
+			deadline := time.Date(2270, time.January, 2, 3, 4, 5, 123000000, time.UTC)
+			Expect(adapter.Set(ctx, "key", "hello", 0).Err()).NotTo(HaveOccurred())
+			Expect(adapter.PExpireAt(ctx, "key", deadline).Result()).To(BeTrue())
+			Expect(adapter.Get(ctx, "key").Result()).To(Equal("hello"))
+			// PExpireTime returns time.Duration (int64 ns), which overflows past year 2262, so read the raw ms integer via Client().
+			Expect(adapter.Client().Do(ctx, adapter.Client().B().Pexpiretime().Key("key").Build()).AsInt64()).To(Equal(int64(9467204645123)))
+		})
+
 		It("should PExpireTime", func() {
 			skipBeforeServerVersion(adapter, "7.2", "7.0", "PEXPIRETIME")
 			// The command returns -1 if the key exists but has no associated expiration time.
@@ -1922,6 +1932,15 @@ func testAdapter(resp3 bool) {
 			Expect(get.Bytes()).To(Equal([]byte("hello")))
 		})
 
+		It("should GetToBuffer with buffer too small", func() {
+			Expect(adapter.Set(ctx, "key", "hello world", 0).Err()).NotTo(HaveOccurred())
+
+			small := make([]byte, 4)
+			get := adapter.GetToBuffer(ctx, "key", small)
+			Expect(get.Err()).To(HaveOccurred())
+			Expect(get.Err().Error()).To(ContainSubstring("buffer too small"))
+		})
+
 		It("should GetToBuffer with exact size buffer", func() {
 			set := adapter.Set(ctx, "key", "hello", 0)
 			Expect(set.Err()).NotTo(HaveOccurred())
@@ -1960,14 +1979,17 @@ func testAdapter(resp3 bool) {
 			get := adapter.GetToBuffer(ctx, "large", buf)
 
 			n, err := get.Result()
-			Expect(n).To(Equal(5))
+			Expect(n).To(Equal(0))
 			Expect(err).To(HaveOccurred())
 			Expect(err).To(MatchError(io.ErrShortBuffer))
-			Expect(get.Bytes()).To(Equal([]byte("hello")))
+			Expect(get.Bytes()).To(BeEmpty())
 
-			value, err := adapter.Get(ctx, "next").Result()
+			// Read the next value the same streaming way, so the check covers the connection GetToBuffer used.
+			next := adapter.GetToBuffer(ctx, "next", make([]byte, 10))
+			n, err = next.Result()
 			Expect(err).NotTo(HaveOccurred())
-			Expect(value).To(Equal("second"))
+			Expect(n).To(Equal(6))
+			Expect(next.Bytes()).To(Equal([]byte("second")))
 		})
 
 		It("should GetToBuffer preserve missing key semantics", func() {
@@ -7014,6 +7036,31 @@ func testAdapter(resp3 bool) {
 				})
 			}
 
+			It("should XAutoClaim return deletedIDs", func() {
+				skipBeforeServerVersion(adapter, "7.2", "7.0", "XAUTOCLAIM deleted IDs")
+				xca := XAutoClaimArgs{
+					Stream:   "stream",
+					Group:    "group",
+					Consumer: "consumer",
+					Start:    "-",
+					Count:    3,
+				}
+				err := adapter.XDel(ctx, "stream", "2-0").Err()
+				Expect(err).NotTo(HaveOccurred())
+
+				msgs, start, ids, err := adapter.XAutoClaimWithDeleted(ctx, xca).Result()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(start).To(Equal("0-0"))
+				Expect(msgs).To(Equal([]XMessage{{
+					ID:     "1-0",
+					Values: map[string]any{"uno": "un"},
+				}, {
+					ID:     "3-0",
+					Values: map[string]any{"tres": "troix"},
+				}}))
+				Expect(ids).To(Equal([]string{"2-0"}))
+			})
+
 			It("should XClaim", func() {
 				msgs, err := adapter.XClaim(ctx, XClaimArgs{
 					Stream:   "stream",
@@ -7390,6 +7437,35 @@ func testAdapter(resp3 bool) {
 				Expect(res).To(Equal([]XInfoConsumer{
 					{Name: "consumer1", Pending: 2, Idle: 0},
 					{Name: "consumer2", Pending: 1, Idle: 0},
+				}))
+			})
+
+			It("should return -1 for nil lag in XINFO GROUPS", func() {
+				skipBeforeServerVersion(adapter, "7.2", "7.0", "XINFO GROUPS lag")
+				_, err := adapter.XAdd(ctx, XAddArgs{Stream: "s", ID: "0-1", Values: []string{"foo", "1"}}).Result()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(adapter.XAdd(ctx, XAddArgs{Stream: "s", ID: "0-2", Values: []string{"foo", "2"}}).Err()).NotTo(HaveOccurred())
+				Expect(adapter.XAdd(ctx, XAddArgs{Stream: "s", ID: "0-3", Values: []string{"foo", "3"}}).Err()).NotTo(HaveOccurred())
+
+				err = adapter.XGroupCreate(ctx, "s", "g", "0").Err()
+				Expect(err).NotTo(HaveOccurred())
+				err = adapter.XReadGroup(ctx, XReadGroupArgs{Group: "g", Consumer: "c", Streams: []string{"s", ">"}, Count: 1, Block: -1, NoAck: false}).Err()
+				Expect(err).NotTo(HaveOccurred())
+
+				Expect(adapter.XDel(ctx, "s", "0-2").Err()).NotTo(HaveOccurred())
+
+				res, err := adapter.XInfoGroups(ctx, "s").Result()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res).To(Equal([]XInfoGroup{
+					{
+						Name:            "g",
+						Consumers:       1,
+						Pending:         1,
+						LastDeliveredID: "0-1",
+						EntriesRead:     1,
+						Lag:             -1, // nil lag from Redis is reported as -1
+					},
 				}))
 			})
 		})
@@ -7873,13 +7949,12 @@ func testAdapter(resp3 bool) {
 			Expect(s).To(Equal(`{"Number":42}`))
 		})
 
-		// TODO
-		// It("should scan custom values using json", func() {
-		//	value := &numberStruct{}
-		//	err := adapter.Get(ctx, "key").Scan(value)
-		//	Expect(err).NotTo(HaveOccurred())
-		//	Expect(value.Number).To(Equal(42))
-		// })
+		It("should scan custom values using json", func() {
+			value := &numberStruct{}
+			err := adapter.Get(ctx, "key").Scan(value)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(value.Number).To(Equal(42))
+		})
 	})
 
 	Describe("Pub/Sub", func() {
@@ -7950,6 +8025,17 @@ func testAdapter(resp3 bool) {
 			Expect(vals.([]any)[0]).To(Equal(int64(12)))
 			Expect(vals.([]any)[1].(error).Error()).To(Equal("error"))
 			Expect(vals.([]any)[2]).To(Equal("abc"))
+		})
+
+		It("returns empty values when args are nil", func() {
+			vals, err := adapter.Eval(
+				ctx,
+				"return {ARGV[1]}",
+				[]string{},
+				nil,
+			).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vals).To(BeEmpty())
 		})
 
 		It("script load", func() {
@@ -8092,6 +8178,17 @@ func testAdapterCache(resp3 bool) {
 			Expect(vals.([]any)[0]).To(Equal(int64(12)))
 			Expect(vals.([]any)[1].(error).Error()).To(Equal("error"))
 			Expect(vals.([]any)[2]).To(Equal("abc"))
+		})
+
+		It("returns empty values when args are nil", func() {
+			vals, err := adapter.EvalRO(
+				ctx,
+				"return {ARGV[1]}",
+				[]string{},
+				nil,
+			).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vals).To(BeEmpty())
 		})
 	})
 
@@ -10586,13 +10683,12 @@ func testAdapterCache(resp3 bool) {
 			Expect(s).To(Equal(`{"Number":42}`))
 		})
 
-		// TODO
-		// It("should scan custom values using json", func() {
-		//	value := &numberStruct{}
-		//	err := adapter.Cache(time.Hour).Get(ctx, "key").Scan(value)
-		//	Expect(err).NotTo(HaveOccurred())
-		//	Expect(value.Number).To(Equal(42))
-		// })
+		It("should scan custom values using json", func() {
+			value := &numberStruct{}
+			err := adapter.Cache(time.Hour).Get(ctx, "key").Scan(value)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(value.Number).To(Equal(42))
+		})
 	})
 
 	Describe("GearsCmdable", func() {
@@ -13787,6 +13883,128 @@ func testAdapterRedis86() {
 				Condition: "INVALID",
 			}, "key1", "val1")
 			Expect(mSetEX.Err()).To(HaveOccurred())
+		})
+
+		It("should SetIFEQ when value matches", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "key", "old-value", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Update only if current value is "old-value"
+			result := adapter.SetIFEQ(ctx, "key", "new-value", "old-value", 0)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("OK"))
+
+			// Verify value was updated
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("new-value"))
+		})
+
+		It("should SetIFEQ fail when value does not match", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "key", "current-value", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Try to update with wrong match value
+			result := adapter.SetIFEQ(ctx, "key", "new-value", "wrong-value", 0)
+			Expect(result.Err()).To(Equal(Nil))
+
+			// Verify value was NOT updated
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("current-value"))
+		})
+
+		It("should SetIFEQ with expiration", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "key", "token-123", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Update with expiration
+			result := adapter.SetIFEQ(ctx, "key", "token-456", "token-123", 500*time.Millisecond)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("OK"))
+
+			// Verify value was updated
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("token-456"))
+
+			// Wait for expiration
+			Eventually(func() error {
+				return adapter.Get(ctx, "key").Err()
+			}, "1s", "100ms").Should(Equal(Nil))
+		})
+
+		It("should SetIFEQGet return previous value", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "key", "old-value", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Update and get previous value
+			result := adapter.SetIFEQGet(ctx, "key", "new-value", "old-value", 0)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("old-value"))
+
+			// Verify value was updated
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("new-value"))
+		})
+
+		It("should SetArgs with IFEQ", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "counter", "100", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Update with IFEQ
+			args := SetArgs{
+				Mode:       "IFEQ",
+				MatchValue: "100",
+				TTL:        1 * time.Hour,
+			}
+			result := adapter.SetArgs(ctx, "counter", "200", args)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("OK"))
+
+			// Verify value was updated
+			val, err := adapter.Get(ctx, "counter").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("200"))
+		})
+
+		It("should SetArgs with IFEQ and GET", func() {
+			skipBeforeServerVersion(adapter, "8.1", "8.4", "SET IFEQ")
+
+			// Set initial value
+			err := adapter.Set(ctx, "key", "old", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			// Update with IFEQ and GET old value
+			args := SetArgs{
+				Mode:       "IFEQ",
+				MatchValue: "old",
+				Get:        true,
+			}
+			result := adapter.SetArgs(ctx, "key", "new", args)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("old"))
+
+			// Verify value was updated
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("new"))
 		})
 	})
 }
