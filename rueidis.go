@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +19,8 @@ import (
 )
 
 const (
-	queueTypeEnvVar = "RUEIDIS_QUEUE_TYPE"
+	queueTypeEnvVar          = "RUEIDIS_QUEUE_TYPE"
+	noProtocolBugPanicEnvVar = "RUEIDIS_NO_PROTOCOL_BUG_PANIC"
 )
 
 // queue types.
@@ -36,10 +38,14 @@ const (
 	queueTypeFlowBuffer = "flowbuffer"
 )
 
-var queueTypeFromEnv string
+var (
+	queueTypeFromEnv          string
+	noProtocolBugPanicFromEnv bool
+)
 
 func init() {
 	queueTypeFromEnv = os.Getenv(queueTypeEnvVar)
+	noProtocolBugPanicFromEnv, _ = strconv.ParseBool(os.Getenv(noProtocolBugPanicEnvVar))
 }
 
 const (
@@ -91,6 +97,11 @@ var (
 	ErrMaxFlushDelayWithYieldBeforeFlush = errors.New("ClientOption.MaxFlushDelay and ClientOption.YieldBeforeFlush cannot be used together")
 	// ErrDedicatedClientRecycled means the caller attempted to use the dedicated client which has been already recycled (after canceled/closed).
 	ErrDedicatedClientRecycled = errors.New("dedicated client should not be used after recycled")
+	// ErrProtocolBug means a connection got a reply that no command was waiting for, or a reply of the wrong kind
+	// for the command waiting, so its replies are out of order. By default, the client panics.
+	// When the RUEIDIS_NO_PROTOCOL_BUG_PANIC environment variable is set to true, the client closes that connection
+	// instead, and the commands waiting on it fail with an error that wraps ErrProtocolBug.
+	ErrProtocolBug = errors.New("protocol bug, message handled out of order")
 	// DisableClientSetInfo is the value that can be used for ClientOption.ClientSetInfo to disable making the CLIENT SETINFO command
 	DisableClientSetInfo = make([]string, 0)
 )
