@@ -153,8 +153,9 @@ for i, resp := range client.DoMulti(context.Background(), cmds...) {
 Alternatively, you can use the `MGet` and `MGetCache` helper functions to easily map keys to their corresponding responses.
 
 ```golang
-val, err := MGet(client, ctx, []string{"k1", "k2"})
-fmt.Println(val["k1"].ToString()) // this is the k1 value
+val, err := rueidis.MGet(client, ctx, []string{"k1", "k2"})
+k1 := val["k1"]
+fmt.Println(k1.ToString()) // this is the k1 value
 ```
 
 ## [Server-Assisted Client-Side Caching](https://redis.io/docs/latest/develop/clients/client-side-caching/)
@@ -372,7 +373,7 @@ wait := c.SetPubSubHooks(rueidis.PubSubHooks{
     //   go func() {
     //       // long work or client.Do(...)
     //   }()
-  }
+  },
 })
 c.Do(ctx, c.B().Subscribe().Channel("ch").Build())
 err := <-wait // disconnected with err
@@ -505,7 +506,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
     SendToReplicas: func(cmd rueidis.Completed) bool {
         return cmd.IsReadOnly()
     },
-    ClusterOption: valkey.ClusterOption{
+    ClusterOption: rueidis.ClusterOption{
         // Set this to periodically refresh the cluster topology.
         // Without it, newly added or removed replicas won't be picked up,
         // because the topology is only refreshed on MOVED/ASK errors or connection closures.
