@@ -162,9 +162,15 @@ func (c *clusterClient) lazyRefresh() {
 	c.sc.DelayDo(c.clusterRefreshStartDelay(), c._refresh)
 }
 
+// clusterRefreshStartDelay returns the random delay before a lazy refresh: below clusterRefreshMaxDelay, which grows
+// with the size of the cluster, and below ShardsRefreshInterval when that is set. A client that already refreshes
+// every ShardsRefreshInterval gains nothing from spreading a lazy refresh over a longer delay.
 func (c *clusterClient) clusterRefreshStartDelay() time.Duration {
 	maxDelay := c.clusterRefreshMaxDelay()
-	return time.Duration(util.FastRand(int(maxDelay)))
+	if iv := c.opt.ClusterOption.ShardsRefreshInterval; iv > 0 && iv < maxDelay {
+		maxDelay = iv
+	}
+	return time.Duration(util.FastRand64(int64(maxDelay)))
 }
 
 func (c *clusterClient) clusterRefreshMaxDelay() time.Duration {
@@ -746,17 +752,35 @@ func (c *clusterClient) unresolvedOnly(slots []uint16) bool {
 func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode RedirectMode) conn {
 	c.mu.RLock()
 	cc := c.conns[addr]
+	stale := cc.conn != nil && c.learnsFrom(prev, slot, mode) && !c.routesTo(slot, cc.conn)
 	c.mu.RUnlock()
 	if cc.conn != nil && prev != cc.conn {
+		if stale {
+			// MOVED is authoritative for the slot. Remember the new owner, as the branches below do,
+			// so the following commands for the slot go there directly instead of being redirected
+			// again until the next topology refresh. Check again under the write lock, since another
+			// redirect or a refresh may have changed the route meanwhile.
+			c.mu.Lock()
+			if c.conns[addr].conn == cc.conn && c.learnsFrom(prev, slot, mode) {
+				c.routeMoved(slot, addr, cc.conn)
+			}
+			c.mu.Unlock()
+		}
 		return cc.conn
 	}
 	c.mu.Lock()
+	if atomic.LoadUint32(&c.stop) != 0 {
+		// Close may have closed the conns already, so install none, as nothing would close it: the command goes
+		// back to prev and fails with ErrClosing.
+		c.mu.Unlock()
+		return prev
+	}
 	if cc = c.conns[addr]; cc.conn == nil {
 		p := c.connFn(addr, c.opt)
 		cc = connrole{conn: p}
 		c.conns[addr] = cc
 		if mode == RedirectMove && slot != cmds.InitSlot {
-			c.wslots[slot] = p
+			c.routeMoved(slot, addr, p)
 		}
 	} else if prev == cc.conn {
 		// try reconnection if the MOVED redirects to the same host,
@@ -770,11 +794,65 @@ func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode 
 		cc = connrole{conn: p}
 		c.conns[addr] = cc
 		if mode == RedirectMove && slot != cmds.InitSlot { // MOVED should always point to the primary.
-			c.wslots[slot] = p
+			c.routeMoved(slot, addr, p)
 		}
+	} else if c.learnsFrom(prev, slot, mode) && !c.routesTo(slot, cc.conn) {
+		// another redirect connected to addr after the check above
+		c.routeMoved(slot, addr, cc.conn)
 	}
 	c.mu.Unlock()
 	return cc.conn
+}
+
+// learnsFrom reports whether a MOVED reply that prev sent for slot should route the slot to a node the client is
+// already connected to. Not with ReplicaOnly, where the slot map points to replicas, which get the writes too, so such
+// a MOVED is usually a replica naming its primary. And only while the slot is still routed through prev, for its
+// writes or its reads, so that a late reply doesn't replace a route that another redirect or a refresh has updated
+// since. c.mu must be held, at least for reading.
+func (c *clusterClient) learnsFrom(prev conn, slot uint16, mode RedirectMode) bool {
+	if mode != RedirectMove || slot == cmds.InitSlot || c.replicaOnly() {
+		return false
+	}
+	if c.wslots[slot] == prev {
+		return true
+	}
+	if c.rslots != nil && c.opt.SendToReplicas != nil {
+		for _, n := range c.rslots[slot] {
+			if n.conn == prev {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// routeMoved routes slot to cc, the primary at addr named by a MOVED reply, until the next topology refresh. When
+// reads are sent to replicas, they follow it too: the replicas known for the slot may no longer serve it, and those
+// of the node named by MOVED are only known after the refresh. c.mu must be held.
+func (c *clusterClient) routeMoved(slot uint16, addr string, cc conn) {
+	c.wslots[slot] = cc
+	if c.rslots != nil && c.opt.SendToReplicas != nil {
+		c.rslots[slot] = nodes{{Addr: addr, conn: cc}}
+	}
+}
+
+// routesTo reports whether slot is already routed to cc as routeMoved routes it: its writes, and its reads when they
+// are sent to replicas. c.mu must be held, at least for reading.
+func (c *clusterClient) routesTo(slot uint16, cc conn) bool {
+	if c.wslots[slot] != cc {
+		return false
+	}
+	if c.rslots != nil && c.opt.SendToReplicas != nil {
+		return len(c.rslots[slot]) == 1 && c.rslots[slot][0].conn == cc
+	}
+	return true
+}
+
+// replicaOnly reports whether the client was configured with ReplicaOnly, so that wslots points to replicas. A client
+// with SendToReplicas has ReplicaOnly set in its copy of the options too, to dial every connection with READONLY, but
+// its wslots points to primaries.
+func (c *clusterClient) replicaOnly() bool {
+	return c.opt.ReplicaOnly && c.opt.SendToReplicas == nil
 }
 
 func (c *clusterClient) B() Builder {
@@ -1783,11 +1861,19 @@ retry:
 	if err == errConnExpired {
 		goto retry
 	}
-	if _, mode := c.shouldRefreshRetry(err, ctx); c.retry && mode != RedirectNone {
-		shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, subscribe, err)
-		if shouldRetry {
-			attempts++
-			goto retry
+	if addr, mode := c.shouldRefreshRetry(err, ctx); mode != RedirectNone {
+		// Route the slot to the node named by MOVED, so that the retry goes there, or the caller's next attempt when
+		// retries are disabled. With ReplicaOnly the slot map holds replicas; the refresh scheduled by
+		// shouldRefreshRetry updates them.
+		if mode == RedirectMove && !c.replicaOnly() {
+			c.redirectOrNew(addr, cc, subscribe.Slot(), mode)
+		}
+		if c.retry {
+			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, subscribe, err)
+			if shouldRetry {
+				attempts++
+				goto retry
+			}
 		}
 	}
 ret:
@@ -1888,7 +1974,9 @@ func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context) (addr
 		} else if ctx.Err() == nil {
 			mode = RedirectRetry
 		}
-		if mode != RedirectNone {
+		// ASK means that the slot is being migrated and is still owned by the node that replied, so the slot
+		// map is right and a refresh has nothing to learn. The MOVED replies after the migration refresh it.
+		if mode != RedirectNone && mode != RedirectAsk {
 			c.lazyRefresh()
 		}
 	}

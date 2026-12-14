@@ -508,7 +508,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
     ClusterOption: valkey.ClusterOption{
         // Set this to periodically refresh the cluster topology.
         // Without it, newly added or removed replicas won't be picked up,
-        // because the topology is only refreshed on MOVED/ASK errors or connection closures.
+        // because the topology is otherwise only refreshed after MOVED replies, errors or closed connections.
         ShardsRefreshInterval: 10 * time.Second,
     },
 })
@@ -520,6 +520,13 @@ the client never discovers the new replicas and continues reading the old shard.
 
 Requests for a slot whose shard has an online replica but no online primary wait for a primary
 until the request context is done or the client closes. `DisableRetry` returns `ErrNoSlot` instead.
+
+When the client follows a `MOVED` redirect from the node that the slot is routed to, it also routes the slot to the
+node that the redirect names until the next topology refresh, so that the following commands for the slot go there
+directly. With `ReplicaOnly`, where the slot map holds replicas, a `MOVED` reply that names a node the client is
+already connected to leaves the route to the refresh. A refresh that is periodic or scheduled after a `MOVED` reply, an
+error or a closed connection starts after a random delay that spreads the refreshes of many clients: up to 1s, growing
+to 30s in clusters of 1000 nodes, or up to `ShardsRefreshInterval` when that is set and shorter.
 
 ```golang
 // Connect to sentinels

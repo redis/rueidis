@@ -352,6 +352,9 @@ type ClusterOption struct {
 	// ShardsRefreshInterval is the interval to scan the cluster topology.
 	// If the value is zero, refreshment will be disabled.
 	// Cluster topology cache refresh happens always in the background after a successful scan.
+	// When it is set, it also caps the random delay before a periodic scan or one scheduled after a MOVED
+	// redirection, an error or a closed connection. Without the cap, that delay is up to 1s, growing to 30s with the
+	// size of the cluster.
 	ShardsRefreshInterval time.Duration
 
 	// MaxMovedRedirections is the maximum number of times to retry a command when receiving MOVED|ASK responses.
