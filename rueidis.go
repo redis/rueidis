@@ -312,7 +312,9 @@ type ClientOption struct {
 
 // SentinelOption contains MasterSet,
 type SentinelOption struct {
-	// TCP & TLS, same as ClientOption but for connecting sentinel
+	// TCP & TLS, same as ClientOption but for connecting sentinel.
+	// Like ClientOption.Dialer, a zero Dialer.Timeout defaults to DefaultDialTimeout
+	// and a zero Dialer.KeepAlive defaults to DefaultTCPKeepAlive.
 	Dialer    net.Dialer
 	TLSConfig *tls.Config
 
