@@ -1607,6 +1607,32 @@ func TestStringCmdFromVerbatimString(t *testing.T) {
 	})
 }
 
+func TestCmdFromVerbatimString(t *testing.T) {
+	t.Parallel()
+
+	t.Run("txt", func(t *testing.T) {
+		cmd := newCmd(mock.Result(mock.RedisVerbatimString("txt", "# Server\r\nredis_version:8.2.1\r\n")))
+		got, err := cmd.Text()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := "# Server\r\nredis_version:8.2.1\r\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("nested", func(t *testing.T) {
+		cmd := newCmd(mock.Result(mock.RedisArray(
+			mock.RedisVerbatimString("txt", "a"),
+			mock.RedisBlobString("txt:b"),
+			mock.RedisMap(map[string]rueidis.RedisMessage{"k": mock.RedisVerbatimString("mkd", "c")}),
+		)))
+		if got, want := cmd.Val(), []any{"a", "txt:b", map[string]any{"k": "c"}}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+}
+
 func TestTopKInfoCmdFrom(t *testing.T) {
 	t.Parallel()
 

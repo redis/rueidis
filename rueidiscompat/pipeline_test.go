@@ -123,10 +123,12 @@ func testAdapterPipeline(resp3 bool) {
 		pipe := adapter.Pipeline()
 		info := pipe.Info(ctx)
 		clients := pipe.ClientList(ctx)
+		do := pipe.Do(ctx, "INFO")
 		_, err := pipe.Exec(ctx)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(info.Val()).To(HavePrefix("# Server"))
 		Expect(clients.Val()).To(HavePrefix("id="))
+		Expect(do.Text()).To(HavePrefix("# Server"))
 	})
 
 	It("should panic for GetToBuffer in Pipeline", func() {
