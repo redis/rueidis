@@ -288,3 +288,21 @@ func TestForEachMaster(t *testing.T) {
 		}
 	})
 }
+
+func TestTSMultiCommandsEmptySelectedLabels(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	client := mock.NewClient(ctrl)
+	adapter := NewAdapter(client)
+	ctx := context.Background()
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MGET", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
+	adapter.TSMGetWithArgs(ctx, []string{"a=b"}, &TSMGetOptions{SelectedLabels: []interface{}{}})
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
+	adapter.TSMRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRangeOptions{SelectedLabels: []interface{}{}})
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MREVRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
+	adapter.TSMRevRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRevRangeOptions{SelectedLabels: []interface{}{}})
+}
