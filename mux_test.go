@@ -96,6 +96,38 @@ func TestNewMuxDailErr(t *testing.T) {
 	}
 }
 
+func TestMuxClosedStaysClosed(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	e := errors.New("any")
+	var dials int64
+	dial := func(ctx context.Context, dst string, opt *ClientOption) (net.Conn, error) {
+		atomic.AddInt64(&dials, 1)
+		return nil, e
+	}
+
+	m := makeMux("", &ClientOption{}, dial)
+	m.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.Do(ctx, cmds.NewCompleted([]string{"PING"}))
+	m.Do(context.Background(), cmds.NewCompleted([]string{"PING"}))
+	if n := atomic.LoadInt64(&dials); n != 0 {
+		t.Fatalf("closed mux dialed %d times", n)
+	}
+
+	m2 := makeMux("", &ClientOption{}, dial)
+	if err := m2.Dial(); err != e {
+		t.Fatalf("unexpected dial error %v", err)
+	}
+	atomic.StoreInt64(&dials, 0)
+	m2.Close()
+	m2.Do(context.Background(), cmds.NewCompleted([]string{"PING"}))
+	m2.Do(context.Background(), cmds.NewCompleted([]string{"PING"}))
+	if n := atomic.LoadInt64(&dials); n != 0 {
+		t.Fatalf("closed mux dialed %d times after a failed dial", n)
+	}
+}
+
 func TestNewMux(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	n1, n2 := net.Pipe()
@@ -1574,5 +1606,82 @@ func (m *mockWire) Close() {
 	}
 	if m.CloseFn != nil {
 		m.CloseFn()
+	}
+}
+
+type closeSpyConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeSpyConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// TestMuxCloseDuringDialClosesLateWire closes a mux while wireFn is dialing.
+// Close walks the slots and closes the wires it finds there; a wire that the
+// in-flight dial installs after that walk used to stay open and kept serving
+// requests, so the client came back to life after Close.
+func TestMuxCloseDuringDialClosesLateWire(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+
+	n1, n2 := net.Pipe()
+	mock := &redisMock{t: t, buf: bufio.NewReader(n2), conn: n2}
+	conn := &closeSpyConn{Conn: n1}
+	dialing := make(chan struct{})
+	release := make(chan struct{})
+	var late *pipe
+
+	m := newMux("", &ClientOption{}, (*pipe)(nil), deadFn(), func(ctx context.Context) wire {
+		close(dialing)
+		<-release
+		p, err := newPipe(ctx, func(context.Context) (net.Conn, error) { return conn, nil }, &ClientOption{})
+		if err != nil {
+			return epipeFn(err)
+		}
+		late = p
+		return p
+	}, func(context.Context) wire { return epipeFn(ErrClosing) })
+	defer m.Close()
+	defer func() {
+		if late != nil {
+			late.Close()
+		}
+	}()
+
+	go func() {
+		mock.Expect("HELLO", "3").Reply(slicemsg('%', []RedisMessage{
+			strmsg('+', "proto"), {typ: ':', intlen: 3},
+		}))
+		mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").ReplyString("OK")
+		mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).ReplyError("UNKNOWN COMMAND")
+		mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).ReplyError("UNKNOWN COMMAND")
+		// Serve the PINGs of the command below and of pipe.Close, then stop
+		// once the test closes the connection.
+		for {
+			exp := mock.Expect("PING")
+			if exp.err != nil {
+				return
+			}
+			exp.ReplyString("OK")
+		}
+	}()
+
+	respCh := make(chan RedisResult, 1)
+	go func() {
+		respCh <- m.Do(context.Background(), cmds.NewCompleted([]string{"PING"}))
+	}()
+
+	<-dialing
+	m.Close()
+	close(release)
+
+	resp := <-respCh
+	if err := resp.Error(); err != ErrClosing {
+		t.Fatalf("a command that waited for the in-flight dial returned %v, want %v", err, ErrClosing)
+	}
+	if !conn.closed.Load() {
+		t.Fatalf("the connection dialed while Close was running was not closed")
 	}
 }

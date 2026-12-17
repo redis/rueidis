@@ -1,13 +1,13 @@
 package rueidis
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +39,14 @@ func IsParseErr(err error) bool {
 func IsRedisBusyGroup(err error) bool {
 	if ret, yes := IsRedisErr(err); yes {
 		return ret.IsBusyGroup()
+	}
+	return false
+}
+
+// IsRedisNoPerm checks if it is a redis NOPERM message.
+func IsRedisNoPerm(err error) bool {
+	if ret, yes := IsRedisErr(err); yes {
+		return ret.IsNoPerm()
 	}
 	return false
 }
@@ -128,6 +136,13 @@ func (r *RedisError) IsNoScript() bool {
 // IsBusyGroup checks if it is a redis BUSYGROUP message.
 func (r *RedisError) IsBusyGroup() bool {
 	return strings.HasPrefix(r.string(), "BUSYGROUP")
+}
+
+// IsNoPerm checks if it is a redis NOPERM message: the ACL user may not run the command, or
+// access one of its keys or channels. Managed services such as Memorystore for Valkey also
+// reply with it to the commands they block, such as CONFIG SET or BGSAVE.
+func (r *RedisError) IsNoPerm() bool {
+	return strings.HasPrefix(r.string(), "NOPERM")
 }
 
 // NewResult returns a RedisResult with the provided RedisMessage and error. This is mostly useful for implementing
@@ -623,8 +638,9 @@ func (m *RedisMessage) cachesize() int {
 	switch m.typ {
 	case typeInteger, typeNull, typeBool:
 	case typeArray, typeMap, typeSet:
-		for _, val := range m.values() {
-			n += val.cachesize()
+		values := m.values()
+		for i := range values {
+			n += values[i].cachesize()
 		}
 	default:
 		n += len(m.string())
@@ -632,24 +648,23 @@ func (m *RedisMessage) cachesize() int {
 	return n
 }
 
-func (m *RedisMessage) serialize(o *bytes.Buffer) {
-	var buf [8]byte // TODO: can we use VarInt instead of fixed 8 bytes for length?
-	o.WriteByte(m.typ)
+func (m *RedisMessage) serialize(o []byte) []byte {
+	// TODO: can we use VarInt instead of fixed 8 bytes for length?
+	o = append(o, m.typ)
 	switch m.typ {
 	case typeInteger, typeNull, typeBool:
-		binary.BigEndian.PutUint64(buf[:], uint64(m.intlen))
-		o.Write(buf[:])
+		o = binary.BigEndian.AppendUint64(o, uint64(m.intlen))
 	case typeArray, typeMap, typeSet:
-		binary.BigEndian.PutUint64(buf[:], uint64(len(m.values())))
-		o.Write(buf[:])
-		for _, val := range m.values() {
-			val.serialize(o)
+		values := m.values()
+		o = binary.BigEndian.AppendUint64(o, uint64(len(values)))
+		for i := range values {
+			o = values[i].serialize(o)
 		}
 	default:
-		binary.BigEndian.PutUint64(buf[:], uint64(len(m.string())))
-		o.Write(buf[:])
-		o.WriteString(m.string())
+		o = binary.BigEndian.AppendUint64(o, uint64(len(m.string())))
+		o = append(o, m.string()...)
 	}
+	return o
 }
 
 var ErrCacheUnmarshal = errors.New("cache unmarshal error")
@@ -692,13 +707,8 @@ func (m *RedisMessage) CacheSize() int {
 // If the provided buffer is nil, CacheMarshal will allocate one.
 // Note that an output format is not compatible with different client versions.
 func (m *RedisMessage) CacheMarshal(buf []byte) []byte {
-	if buf == nil {
-		buf = make([]byte, 0, m.CacheSize())
-	}
-	o := bytes.NewBuffer(buf)
-	o.Write(m.ttl[:7])
-	m.serialize(o)
-	return o.Bytes()
+	buf = slices.Grow(buf, m.CacheSize())
+	return m.serialize(append(buf, m.ttl[:7]...))
 }
 
 // CacheUnmarshalView construct the RedisMessage from the buffer produced by CacheMarshal.
@@ -1274,7 +1284,7 @@ func (m *RedisMessage) AsStrMap() (map[string]string, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			r[k.string()] = v.string()
+			r[k.mapKey()] = v.string()
 		}
 		return r, nil
 	}
@@ -1294,13 +1304,13 @@ func (m *RedisMessage) AsIntMap() (map[string]int64, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			if k.typ == typeBlobString || k.typ == typeSimpleString {
+			if k.typ == typeBlobString || k.typ == typeSimpleString || k.typ == typeInteger {
 				if len(v.string()) != 0 {
-					if r[k.string()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
+					if r[k.mapKey()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
 						return nil, err
 					}
 				} else if v.typ == typeInteger || v.typ == typeNull {
-					r[k.string()] = v.intlen
+					r[k.mapKey()] = v.intlen
 				}
 			}
 		}
@@ -1553,10 +1563,11 @@ func (m *RedisMessage) ToAny() (any, error) {
 	case typeMap:
 		vs := make(map[string]any, len(m.values())/2)
 		for i := 0; i < len(m.values()); i += 2 {
+			k := m.values()[i].mapKey()
 			if v, err := m.values()[i+1].ToAny(); err != nil && !IsRedisNil(err) {
-				vs[m.values()[i].string()] = err
+				vs[k] = err
 			} else {
-				vs[m.values()[i].string()] = v
+				vs[k] = v
 			}
 		}
 		return vs, nil
@@ -1630,6 +1641,15 @@ func (m *RedisMessage) setExpireAt(pttl int64) {
 	m.ttl[4] = byte(pttl >> 32)
 	m.ttl[5] = byte(pttl >> 40)
 	m.ttl[6] = byte(pttl >> 48)
+}
+
+// mapKey returns the key of a map entry as a string. Integer keys, such as the
+// buckets in a LATENCY HISTOGRAM reply, are formatted in base 10.
+func (m *RedisMessage) mapKey() string {
+	if m.typ == typeInteger {
+		return strconv.FormatInt(m.intlen, 10)
+	}
+	return m.string()
 }
 
 func toMap(values []RedisMessage) (map[string]RedisMessage, error) {

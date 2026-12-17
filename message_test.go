@@ -157,6 +157,34 @@ func TestIsRedisBusyGroup(t *testing.T) {
 	}
 }
 
+func TestIsRedisNoPerm(t *testing.T) {
+	for _, c := range []struct {
+		msg  string
+		want bool
+	}{
+		{msg: "NOPERM User default has no permissions to run the 'config|set' command", want: true},
+		{msg: "NOPERM this user has no permissions to run the 'bgsave' command", want: true},
+		{msg: "NOPERM No permissions to access a key", want: true},
+		{msg: "NOAUTH Authentication required.", want: false}, // shares the "NO" prefix
+		{msg: "ERR unknown command 'CONFIG', with args beginning with: 'SET'", want: false},
+		{msg: "BUSYGROUP Consumer Group name already exists", want: false},
+	} {
+		e := RedisError(strmsg('-', c.msg))
+		if got := e.IsNoPerm(); got != c.want {
+			t.Errorf("IsNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+		if got := IsRedisNoPerm(&e); got != c.want {
+			t.Errorf("IsRedisNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+	}
+	noPerm := RedisError(strmsg('-', "NOPERM User default has no permissions to run the 'save' command"))
+	for _, err := range []error{nil, Nil, errors.New("NOPERM"), wrapped{msg: "wrapped", err: &noPerm}} {
+		if IsRedisNoPerm(err) {
+			t.Errorf("IsRedisNoPerm(%v) = true, want false", err)
+		}
+	}
+}
+
 //gocyclo:ignore
 func TestRedisResult(t *testing.T) {
 	//Add erroneous type
@@ -1704,6 +1732,37 @@ func TestRedisMessage(t *testing.T) {
 		}
 	})
 
+	t.Run("Integer map keys", func(t *testing.T) {
+		// The histogram_usec map in a LATENCY HISTOGRAM reply has integer keys.
+		histogram := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, {typ: ':', intlen: 2},
+			{typ: ':', intlen: 4}, {typ: ':', intlen: 27},
+			{typ: ':', intlen: 8}, {typ: ':', intlen: 32},
+		})
+
+		if val, err := histogram.ToAny(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]any{"1": int64(2), "4": int64(27), "8": int64(32)}, val) {
+			t.Fatalf("unexpected ToAny value: %v", val)
+		}
+
+		if val, err := histogram.AsIntMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]int64{"1": 2, "4": 27, "8": 32}, val) {
+			t.Fatalf("unexpected AsIntMap value: %v", val)
+		}
+
+		names := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, strmsg('+', "one"),
+			{typ: ':', intlen: -2}, strmsg('+', "minus two"),
+		})
+		if val, err := names.AsStrMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]string{"1": "one", "-2": "minus two"}, val) {
+			t.Fatalf("unexpected AsStrMap value: %v", val)
+		}
+	})
+
 	t.Run("AsXRangeEntry - no range id", func(t *testing.T) {
 		if _, err := (&RedisMessage{typ: '_'}).AsXRangeEntry(); err == nil {
 			t.Fatal("AsXRangeEntry did not fail as expected")
@@ -2758,5 +2817,14 @@ func TestXRangeSlice_OrderAndDuplicates(t *testing.T) {
 
 	if !reflect.DeepEqual(newStyleAsMap, oldStyleMap) {
 		t.Errorf("Map conversion doesn't match expected behavior. Got %v, want %v", newStyleAsMap, oldStyleMap)
+	}
+}
+
+func TestCacheMarshalAllocs(t *testing.T) {
+	m := RedisMessage{typ: typeArray}
+	m.setValues([]RedisMessage{strmsg(typeBlobString, "a"), {typ: typeInteger, intlen: 1}})
+	buf := make([]byte, 0, m.CacheSize())
+	if n := testing.AllocsPerRun(100, func() { m.CacheMarshal(buf) }); n != 0 {
+		t.Fatalf("CacheMarshal allocated %v times with a large enough buffer", n)
 	}
 }

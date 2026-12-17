@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -3691,4 +3692,29 @@ func TestSentinelRefreshRetryBackoff(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("refreshRetry did not return after Close — goroutine leaked")
 	}
+}
+
+func TestSentinelOptDialerDefaults(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	t.Run("zero dialer gets the ClientOption defaults", func(t *testing.T) {
+		o := newSentinelOpt(&ClientOption{Sentinel: SentinelOption{MasterSet: "mymaster"}})
+		if o.Dialer.Timeout != DefaultDialTimeout {
+			t.Fatalf("unexpected sentinel dial timeout %v", o.Dialer.Timeout)
+		}
+		if o.Dialer.KeepAlive != DefaultTCPKeepAlive {
+			t.Fatalf("unexpected sentinel keepalive %v", o.Dialer.KeepAlive)
+		}
+	})
+	t.Run("explicit values are kept", func(t *testing.T) {
+		o := newSentinelOpt(&ClientOption{Sentinel: SentinelOption{
+			MasterSet: "mymaster",
+			Dialer:    net.Dialer{Timeout: time.Second, KeepAlive: -1},
+		}})
+		if o.Dialer.Timeout != time.Second {
+			t.Fatalf("unexpected sentinel dial timeout %v", o.Dialer.Timeout)
+		}
+		if o.Dialer.KeepAlive != -1 {
+			t.Fatalf("unexpected sentinel keepalive %v", o.Dialer.KeepAlive)
+		}
+	})
 }
