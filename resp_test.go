@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	crand "crypto/rand"
+	"errors"
 	"io"
 	"math"
 	"math/rand"
@@ -739,4 +740,45 @@ func randN(n int) (v int) {
 		v = rand.Intn(n)
 	}
 	return
+}
+
+// streamErrWriter reports a real error together with a short write. The writer
+// error must be preserved instead of being replaced by io.ErrShortWrite.
+type streamErrWriter struct {
+	n   int
+	err error
+}
+
+func (w *streamErrWriter) Write(p []byte) (int, error) {
+	if len(p) > w.n {
+		return w.n, w.err
+	}
+	return len(p), w.err
+}
+
+// Every scalar branch of streamTo must report io.ErrShortWrite when the
+// destination accepts fewer bytes than offered.
+func TestStreamToShortWrite(t *testing.T) {
+	t.Run("simple string reports short write", func(t *testing.T) {
+		w := &streamErrWriter{n: 4}
+		_, err, _ := streamTo(bufio.NewReader(strings.NewReader("+Hello word\r\n")), w)
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("simple string: got %v, want io.ErrShortWrite (bytes silently lost)", err)
+		}
+	})
+	t.Run("integer reports short write", func(t *testing.T) {
+		w := &streamErrWriter{n: 4}
+		_, err, _ := streamTo(bufio.NewReader(strings.NewReader(":1234567\r\n")), w)
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("integer: got %v, want io.ErrShortWrite (bytes silently lost)", err)
+		}
+	})
+	t.Run("writer error is preserved", func(t *testing.T) {
+		want := errors.New("destination failed")
+		w := &streamErrWriter{n: 4, err: want}
+		_, err, _ := streamTo(bufio.NewReader(strings.NewReader("+Hello word\r\n")), w)
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want the original writer error %v", err, want)
+		}
+	})
 }
