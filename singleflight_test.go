@@ -384,3 +384,81 @@ func TestSingleFlightDoNowCancellationIsIndependent(t *testing.T) {
 		t.Fatalf("new run: %v, calls %d", err, runs)
 	}
 }
+
+func TestSingleFlightDoNowInitiatorCancellation(t *testing.T) {
+	for _, kind := range []string{"cancel", "deadline"} {
+		t.Run(kind, func(t *testing.T) {
+			defer ShouldNotLeak(SetupLeakDetection())
+			sg := call{}
+			started, release := make(chan struct{}), make(chan struct{})
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			want := errors.New("shared refresh result")
+			var calls atomic.Int64
+			var ctx context.Context
+			var cancel context.CancelFunc
+			wantContext := context.Canceled
+			if kind == "deadline" {
+				ctx, cancel = context.WithTimeout(context.Background(), 250*time.Millisecond)
+				wantContext = context.DeadlineExceeded
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+			initiator := make(chan error, 1)
+			go func() {
+				initiator <- sg.DoNow(ctx, func() error { calls.Add(1); close(started); <-release; return want })
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("refresh did not start")
+			}
+			follower := make(chan error, 1)
+			go func() { follower <- sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }) }()
+			deadline := time.Now().Add(time.Second)
+			for sg.suppressing() < 2 {
+				if time.Now().After(deadline) {
+					t.Fatal("follower did not join the refresh")
+				}
+				runtime.Gosched()
+			}
+			if kind == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-initiator:
+				if err != wantContext {
+					t.Fatalf("got %v, want %v", err, wantContext)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("initiator did not stop waiting when its context ended")
+			}
+			select {
+			case err := <-follower:
+				t.Fatalf("cancelling the initiator ended the shared refresh: %v", err)
+			default:
+			}
+			close(release)
+			released = true
+			select {
+			case err := <-follower:
+				if err != want {
+					t.Fatalf("follower got %v, want the refresh result", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("follower did not receive the refresh result")
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("executed %d callbacks, want 1", n)
+			}
+			if err := sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }); err != nil || calls.Load() != 2 {
+				t.Fatalf("next refresh failed: err=%v callbacks=%d", err, calls.Load())
+			}
+		})
+	}
+}

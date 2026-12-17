@@ -37,7 +37,8 @@ func (c *call) Do(ctx context.Context, fn func() error) error {
 	return c.join(ctx, fn, false)
 }
 
-// DoNow joins or starts a run, ending a pending DelayDo delay immediately.
+// DoNow joins or starts a background run, ending a pending DelayDo delay immediately.
+// Each caller can stop waiting without cancelling the shared run.
 func (c *call) DoNow(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -49,7 +50,17 @@ func (c *call) join(ctx context.Context, fn func() error, now bool) error {
 	c.mu.Lock()
 	c.cn++
 	fl := c.fl
-	if fl != nil {
+	if fl == nil {
+		fl = &flight{ch: make(chan struct{})}
+		c.fl = fl
+		c.mu.Unlock()
+		if !now {
+			return c.do(fl, fn)
+		}
+		// The caller starting a foreground refresh must be able to cancel its
+		// wait too. The shared work continues for any other callers.
+		go c.do(fl, fn)
+	} else {
 		// Capture and wake the same flight under the lock. Calling Do after waking
 		// could start a second run if the first finished before Do acquired the lock.
 		if now && fl.now != nil && !fl.cut {
@@ -57,21 +68,17 @@ func (c *call) join(ctx context.Context, fn func() error, now bool) error {
 			close(fl.now)
 		}
 		c.mu.Unlock()
-		if ctxCh := ctx.Done(); ctxCh != nil {
-			select {
-			case <-fl.ch:
-			case <-ctxCh:
-				return ctx.Err()
-			}
-		} else {
-			<-fl.ch
-		}
-		return fl.err
 	}
-	fl = &flight{ch: make(chan struct{})}
-	c.fl = fl
-	c.mu.Unlock()
-	return c.do(fl, fn)
+	if ctxCh := ctx.Done(); ctxCh != nil {
+		select {
+		case <-fl.ch:
+		case <-ctxCh:
+			return ctx.Err()
+		}
+	} else {
+		<-fl.ch
+	}
+	return fl.err
 }
 
 // DelayDo sleeps for delay then runs fn, deduping concurrent callers via singleflight.
