@@ -462,6 +462,18 @@ func (c *Pipeline) SetNX(ctx context.Context, key string, value any, expiration 
 	return ret
 }
 
+func (c *Pipeline) SetIFEQ(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StatusCmd {
+	ret := c.comp.SetIFEQ(ctx, key, value, matchValue, expiration)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) SetIFEQGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd {
+	ret := c.comp.SetIFEQGet(ctx, key, value, matchValue, expiration)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
 func (c *Pipeline) SetXX(ctx context.Context, key string, value any, expiration time.Duration) *BoolCmd {
 	ret := c.comp.SetXX(ctx, key, value, expiration)
 	c.rets = append(c.rets, ret)
@@ -1182,6 +1194,12 @@ func (c *Pipeline) XAck(ctx context.Context, stream, group string, ids ...string
 	return ret
 }
 
+func (c *Pipeline) XNack(ctx context.Context, a XNackArgs) *IntCmd {
+	ret := c.comp.XNack(ctx, a)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
 func (c *Pipeline) XPending(ctx context.Context, stream, group string) *XPendingCmd {
 	ret := c.comp.XPending(ctx, stream, group)
 	c.rets = append(c.rets, ret)
@@ -1208,6 +1226,12 @@ func (c *Pipeline) XClaimJustID(ctx context.Context, a XClaimArgs) *StringSliceC
 
 func (c *Pipeline) XAutoClaim(ctx context.Context, a XAutoClaimArgs) *XAutoClaimCmd {
 	ret := c.comp.XAutoClaim(ctx, a)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) XAutoClaimWithDeleted(ctx context.Context, a XAutoClaimArgs) *XAutoClaimWithDeletedCmd {
+	ret := c.comp.XAutoClaimWithDeleted(ctx, a)
 	c.rets = append(c.rets, ret)
 	return ret
 }
@@ -3240,6 +3264,18 @@ func (c *Pipeline) SSubscribe(_ context.Context, _ ...string) PubSub {
 
 func (c *Pipeline) Watch(_ context.Context, _ func(Tx) error, _ ...string) error {
 	panic("not implemented")
+}
+
+func (c *Pipeline) Wait(ctx context.Context, numreplicas int64, timeout time.Duration) *IntCmd {
+	ret := c.comp.Wait(ctx, numreplicas, timeout)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) WaitAOF(ctx context.Context, numlocal, numreplicas int64, timeout time.Duration) *IntSliceCmd {
+	ret := c.comp.WaitAOF(ctx, numlocal, numreplicas, timeout)
+	c.rets = append(c.rets, ret)
+	return ret
 }
 
 func (c *Pipeline) ForEachMaster(_ context.Context, _ func(ctx context.Context, client Cmdable) error) error {

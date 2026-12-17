@@ -954,7 +954,7 @@ availability_zone:us-west-1a
 		n1.Close()
 		n2.Close()
 	})
-	t.Run("Auth Credentials Refresh Timer Lifecycle", func(t *testing.T) {
+	t.Run("Auth Credentials Refresh Runs While Checked Out", func(t *testing.T) {
 		n1, n2 := net.Pipe()
 		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
 		refreshDone := make(chan struct{})
@@ -989,28 +989,27 @@ availability_zone:us-west-1a
 		if err != nil {
 			t.Fatalf("pipe setup failed: %v", err)
 		}
+		// A pipe checked out from a pool, as by Dedicate, keeps refreshing.
 		if !p.StopTimer() {
 			t.Fatal("StopTimer returned false")
 		}
-		time.Sleep(50 * time.Millisecond)
-		if calls.Load() != 1 {
-			t.Fatalf("auth refresh ran while the timer was stopped, got %d calls", calls.Load())
-		}
-		p.ResetTimer()
 		select {
 		case <-refreshDone:
 		case <-time.After(time.Second):
-			t.Fatal("auth refresh did not resume after ResetTimer")
+			t.Fatal("auth refresh did not run while the pipe was checked out")
 		}
+		p.ResetTimer()
 		p.Close()
 		mock.Close()
 		n1.Close()
 		n2.Close()
 	})
-	t.Run("Auth Credentials Refresh Timeout", func(t *testing.T) {
+	t.Run("Auth Credentials Refresh Behind Blocking Command", func(t *testing.T) {
 		n1, n2 := net.Pipe()
 		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
-		refreshRead := make(chan struct{})
+		blocked := make(chan struct{})
+		unblock := make(chan struct{})
+		refreshDone := make(chan struct{})
 		go func() {
 			mock.Expect("HELLO", "3", "AUTH", "ua", "pa").
 				Reply(slicemsg(
@@ -1026,17 +1025,111 @@ availability_zone:us-west-1a
 				ReplyError("UNKNOWN COMMAND")
 			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).
 				ReplyError("UNKNOWN COMMAND")
-			mock.Expect("AUTH", "ua", "pa2")
-			close(refreshRead)
+			blpop := mock.Expect("BLPOP", "k", "0")
+			close(blocked)
+			<-unblock
+			blpop.Reply(slicemsg('*', []RedisMessage{strmsg('+', "k"), strmsg('+', "v")}))
+			// The AUTH that timed out behind BLPOP is still applied.
+			mock.Expect("AUTH", "ua", "pa2").
+				ReplyString("OK")
+			mock.Expect("PING").
+				ReplyString("PONG")
+			close(refreshDone)
 		}()
+		far := time.Now().Add(time.Hour)
 		var calls atomic.Int64
 		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
 			ConnWriteTimeout: 20 * time.Millisecond,
 			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
 				if calls.Add(1) == 1 {
+					return AuthCredentials{Username: "ua", Password: "pa", RefreshAfter: time.Now().Add(time.Hour)}, nil
+				}
+				return AuthCredentials{Username: "ua", Password: "pa2", RefreshAfter: far}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("pipe setup failed: %v", err)
+		}
+		blpopDone := make(chan error, 1)
+		go func() {
+			blpopDone <- p.Do(context.Background(), cmds.NewBlockingCompleted([]string{"BLPOP", "k", "0"})).Error()
+		}()
+		<-blocked
+		now := time.Now()
+		p.authRefreshAt.Store(&now)
+		p.authTimer.Reset(0)
+		// The AUTH hits ConnWriteTimeout behind BLPOP. The refresh must still
+		// schedule the next one and keep the pipe open.
+		deadline := time.After(time.Second)
+		for at := p.authRefreshAt.Load(); !at.Equal(far); at = p.authRefreshAt.Load() {
+			select {
+			case <-deadline:
+				t.Fatal("auth refresh did not finish behind the blocking command")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if err := p.Error(); err != nil {
+			t.Fatalf("auth refresh closed the pipe behind a blocking command: %v", err)
+		}
+		close(unblock)
+		if err := <-blpopDone; err != nil {
+			t.Fatalf("unexpected blpop err %v", err)
+		}
+		if err := p.Do(context.Background(), cmds.PingCmd).Error(); err != nil {
+			t.Fatalf("unexpected ping err %v", err)
+		}
+		select {
+		case <-refreshDone:
+		case <-time.After(time.Second):
+			t.Fatal("queued AUTH was not applied after the blocking command")
+		}
+		p.Close()
+		mock.Close()
+		n1.Close()
+		n2.Close()
+	})
+	t.Run("Auth Credentials Refresh Timeout Keeps Pipe", func(t *testing.T) {
+		// On a pipelining pipe, as every pub/sub pipe is, an AUTH that hits
+		// ConnWriteTimeout does not close the pipe, and its late reply is
+		// consumed.
+		n1, n2 := net.Pipe()
+		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
+		refreshRead := make(chan struct{})
+		authReply := make(chan struct{})
+		refreshDone := make(chan struct{})
+		go func() {
+			mock.Expect("HELLO", "3", "AUTH", "ua", "pa").
+				Reply(slicemsg(
+					'%',
+					[]RedisMessage{
+						strmsg('+', "proto"),
+						{typ: ':', intlen: 3},
+					},
+				))
+			mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").
+				ReplyString("OK")
+			mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).
+				ReplyError("UNKNOWN COMMAND")
+			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).
+				ReplyError("UNKNOWN COMMAND")
+			auth := mock.Expect("AUTH", "ua", "pa2")
+			close(refreshRead)
+			<-authReply
+			auth.ReplyString("OK")
+			mock.Expect("PING").
+				ReplyString("PONG")
+			close(refreshDone)
+		}()
+		far := time.Now().Add(time.Hour)
+		var calls atomic.Int64
+		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
+			ConnWriteTimeout: 20 * time.Millisecond,
+			AlwaysPipelining: true,
+			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
+				if calls.Add(1) == 1 {
 					return AuthCredentials{Username: "ua", Password: "pa", RefreshAfter: time.Now().Add(10 * time.Millisecond)}, nil
 				}
-				return AuthCredentials{Username: "ua", Password: "pa2"}, nil
+				return AuthCredentials{Username: "ua", Password: "pa2", RefreshAfter: far}, nil
 			},
 		})
 		if err != nil {
@@ -1047,13 +1140,91 @@ availability_zone:us-west-1a
 		case <-time.After(time.Second):
 			t.Fatal("auth refresh command was not sent")
 		}
+		// The mock holds the reply past ConnWriteTimeout.
 		deadline := time.After(time.Second)
-		for p.Error() == nil {
+		for at := p.authRefreshAt.Load(); !at.Equal(far); at = p.authRefreshAt.Load() {
+			if err := p.Error(); err != nil {
+				t.Fatalf("auth refresh timeout closed the pipe: %v", err)
+			}
 			select {
 			case <-deadline:
-				t.Fatal("auth refresh did not honor ConnWriteTimeout")
-			case <-time.After(10 * time.Millisecond):
+				t.Fatal("auth refresh did not finish")
+			case <-time.After(5 * time.Millisecond):
 			}
+		}
+		close(authReply)
+		if err := p.Do(context.Background(), cmds.PingCmd).Error(); err != nil {
+			t.Fatalf("unexpected ping err %v", err)
+		}
+		select {
+		case <-refreshDone:
+		case <-time.After(time.Second):
+			t.Fatal("late AUTH reply was not consumed")
+		}
+		p.Close()
+		mock.Close()
+		n1.Close()
+		n2.Close()
+	})
+	t.Run("Auth Credentials Refresh Rejected Keeps Pipe", func(t *testing.T) {
+		// A rejected AUTH, as a subscribed RESP2 connection or Valkey 8.1 to
+		// 9.x with module auth reply, leaves the pipe open with its current
+		// credentials and schedules the next refresh.
+		n1, n2 := net.Pipe()
+		mock := &redisMock{buf: bufio.NewReader(n2), conn: n2, t: t}
+		refreshDone := make(chan struct{})
+		go func() {
+			mock.Expect("HELLO", "3", "AUTH", "ua", "pa").
+				Reply(slicemsg(
+					'%',
+					[]RedisMessage{
+						strmsg('+', "proto"),
+						{typ: ':', intlen: 3},
+					},
+				))
+			mock.Expect("CLIENT", "TRACKING", "ON", "OPTIN").
+				ReplyString("OK")
+			mock.Expect("CLIENT", "SETINFO", "LIB-NAME", LibName).
+				ReplyError("UNKNOWN COMMAND")
+			mock.Expect("CLIENT", "SETINFO", "LIB-VER", LibVer).
+				ReplyError("UNKNOWN COMMAND")
+			mock.Expect("AUTH", "ua", "pa2").
+				ReplyError("ERR Can't execute 'auth': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+			mock.Expect("PING").
+				ReplyString("PONG")
+			close(refreshDone)
+		}()
+		far := time.Now().Add(time.Hour)
+		var calls atomic.Int64
+		p, err := newPipe(context.Background(), func(ctx context.Context) (net.Conn, error) { return n1, nil }, &ClientOption{
+			AuthCredentialsFn: func(context AuthCredentialsContext) (AuthCredentials, error) {
+				if calls.Add(1) == 1 {
+					return AuthCredentials{Username: "ua", Password: "pa", RefreshAfter: time.Now().Add(10 * time.Millisecond)}, nil
+				}
+				return AuthCredentials{Username: "ua", Password: "pa2", RefreshAfter: far}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("pipe setup failed: %v", err)
+		}
+		deadline := time.After(time.Second)
+		for at := p.authRefreshAt.Load(); !at.Equal(far); at = p.authRefreshAt.Load() {
+			if err := p.Error(); err != nil {
+				t.Fatalf("rejected auth refresh closed the pipe: %v", err)
+			}
+			select {
+			case <-deadline:
+				t.Fatal("auth refresh did not finish")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if err := p.Do(context.Background(), cmds.PingCmd).Error(); err != nil {
+			t.Fatalf("unexpected ping err %v", err)
+		}
+		select {
+		case <-refreshDone:
+		case <-time.After(time.Second):
+			t.Fatal("pipe unusable after the rejected auth refresh")
 		}
 		p.Close()
 		mock.Close()
@@ -1617,6 +1788,56 @@ func TestBlockWriteWithNoMaxFlushDelay(t *testing.T) {
 	}
 }
 
+func TestWriteWithYieldBeforeFlush(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, mock, cancel, _ := setup(t, ClientOption{
+		AlwaysPipelining: true,
+		YieldBeforeFlush: true,
+	})
+	defer cancel()
+	times := 2000
+	wg := sync.WaitGroup{}
+	wg.Add(times)
+
+	for range times {
+		go func() {
+			defer wg.Done()
+			ExpectOK(t, p.Do(context.Background(), cmds.NewCompleted([]string{"PING"})))
+		}()
+	}
+	for range times {
+		mock.Expect("PING").ReplyString("OK")
+	}
+	wg.Wait()
+}
+
+func TestBlockWriteWithYieldBeforeFlush(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, mock, cancel, _ := setup(t, ClientOption{
+		AlwaysPipelining: true,
+		YieldBeforeFlush: true,
+	})
+	defer cancel()
+	times := 2000
+	wg := sync.WaitGroup{}
+	wg.Add(times)
+
+	for range times {
+		go func() {
+			defer wg.Done()
+			for _, resp := range p.DoMulti(context.Background(),
+				cmds.NewBlockingCompleted([]string{"PING"}),
+				cmds.NewBlockingCompleted([]string{"PING"})).s {
+				ExpectOK(t, resp)
+			}
+		}()
+	}
+	for range times {
+		mock.Expect("PING").ReplyString("OK").Expect("PING").ReplyString("OK")
+	}
+	wg.Wait()
+}
+
 func TestWriteMultiFlush(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	p, mock, cancel, _ := setup(t, ClientOption{})
@@ -1794,6 +2015,29 @@ func TestDoStreamRecycleDestinationFull(t *testing.T) {
 	}
 }
 
+func TestDoStreamChunkedDestinationFull(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, mock, cancel, _ := setup(t, ClientOption{})
+	defer cancel()
+	go func() {
+		mock.Expect("GET", "a")
+		_, _ = io.WriteString(mock.conn, "$?\r\n;4\r\nHell\r\n;5\r\no wor\r\n;1\r\nd\r\n;0\r\n")
+	}()
+	conns := newPool(1, nil, 0, 0, nil)
+	s := p.DoStream(context.Background(), conns, cmds.NewCompleted([]string{"GET", "a"}))
+	buf := &limitedbuffer{buf: make([]byte, 1)}
+	n, err := s.WriteTo(buf)
+	if n != 1 || err != io.EOF || buf.String() != "H" {
+		t.Fatalf("unexpected stream result: n=%d, err=%v, data=%q", n, err, buf.String())
+	}
+	if s.HasNext() {
+		t.Fatal("stream should stop after an incomplete response")
+	}
+	if p.Error() == nil {
+		t.Fatal("pipe with unread response chunks must be closed")
+	}
+}
+
 func TestDoMultiStreamRecycle(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	p, mock, cancel, _ := setup(t, ClientOption{})
@@ -1895,12 +2139,122 @@ func TestPanicOnProtocolBug(t *testing.T) {
 	}()
 
 	defer func() {
-		if v := recover(); v != protocolbug {
-			t.Fatalf("should panic on protocolbug")
+		const want = "protocol bug, message handled out of order: got simple string of 11 bytes with no command waiting"
+		if err, ok := recover().(error); !ok || !errors.Is(err, ErrProtocolBug) || err.Error() != want {
+			t.Fatalf("should panic on protocolbug, got %v", err)
 		}
 	}()
 
 	p._backgroundRead()
+}
+
+func isProtocolBug(v any) bool {
+	err, ok := v.(error)
+	return ok && errors.Is(err, ErrProtocolBug)
+}
+
+func setNoProtocolBugPanic(t *testing.T) {
+	old := noProtocolBugPanicFromEnv
+	noProtocolBugPanicFromEnv = true
+	t.Cleanup(func() { noProtocolBugPanicFromEnv = old })
+}
+
+func TestNoPanicOnProtocolBug(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	setNoProtocolBugPanic(t)
+
+	p, mock, _, _ := setup(t, ClientOption{})
+	p.background()
+
+	go func() {
+		mock.Expect("GET", "a").ReplyString("1").ReplyString("unexpected")
+	}()
+	if v, err := p.Do(context.Background(), cmds.NewCompleted([]string{"GET", "a"})).ToString(); err != nil || v != "1" {
+		t.Fatalf("unexpected result %v %v", v, err)
+	}
+	waitPipeClosed(t, p)
+	if err := p.Error(); !errors.Is(err, ErrProtocolBug) {
+		t.Fatalf("unexpected pipe error %v", err)
+	}
+	if err := p.Do(context.Background(), cmds.NewCompleted([]string{"GET", "a"})).Error(); !errors.Is(err, ErrProtocolBug) {
+		t.Fatalf("unexpected result error %v", err)
+	}
+}
+
+func TestNoPanicOnProtocolBugFailsWaitingCommand(t *testing.T) {
+	setNoProtocolBugPanic(t)
+
+	for _, c := range []struct {
+		name    string
+		cmds    []cmds.Completed
+		replies []RedisMessage
+		want    string
+	}{
+		{
+			name: "push while waiting for a reply",
+			cmds: []cmds.Completed{cmds.NewCompleted([]string{"GET", "a"})},
+			replies: []RedisMessage{slicemsg('>', []RedisMessage{
+				strmsg('+', "subscribe"),
+				strmsg('+', "ch1"),
+				{typ: ':', intlen: 1},
+			})},
+			want: `got push "subscribe" of 3 elements while waiting for GET`,
+		},
+		{
+			name:    "missing unsubscribe reply",
+			cmds:    []cmds.Completed{cmds.NewBuilder(cmds.NoSlot).Sunsubscribe().Channel("ch1").Build(), cmds.PingCmd},
+			replies: []RedisMessage{strmsg('-', "MOVED 1 127.0.0.1:6379"), strmsg('-', "MOVED 1 127.0.0.1:6379")},
+			want:    `got simple error MOVED while waiting for PING`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			defer ShouldNotLeak(SetupLeakDetection())
+			p, mock, _, _ := setup(t, ClientOption{})
+			atomic.StoreInt32(&p.state, 1)
+
+			var chs []chan RedisResult
+			for _, cmd := range c.cmds {
+				ch, _ := p.queue.PutOne(context.Background(), cmd)
+				p.queue.NextWriteCmd()
+				chs = append(chs, ch)
+			}
+			go func() {
+				mock.Expect().Reply(c.replies...)
+			}()
+			result := make(chan error, 1)
+			go func() {
+				for _, ch := range chs[:len(chs)-1] {
+					<-ch
+				}
+				result <- (<-chs[len(chs)-1]).Error()
+			}()
+
+			want := "protocol bug, message handled out of order: " + c.want
+			if err := p._backgroundRead(); !errors.Is(err, ErrProtocolBug) || err.Error() != want {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if err := <-result; !errors.Is(err, ErrProtocolBug) {
+				t.Fatalf("unexpected result error %v", err)
+			}
+		})
+	}
+}
+
+func TestDescribeReply(t *testing.T) {
+	for _, c := range []struct {
+		msg  RedisMessage
+		want string
+	}{
+		{strmsg('-', "READONLY You can't write against a read only replica."), "simple error READONLY"},
+		{strmsg('-', "user:alice@example.com not found"), "simple error of 32 bytes"},
+		{strmsg('$', "secret"), "blob string of 6 bytes"},
+		{slicemsg('*', []RedisMessage{strmsg('+', "secret"), strmsg('+', "secret")}), "array of 2 elements"},
+		{RedisMessage{typ: '?'}, `type '?'`},
+	} {
+		if got := describeReply(&c.msg); got != c.want {
+			t.Errorf("describeReply(%v) = %q, want %q", c.msg, got, c.want)
+		}
+	}
 }
 
 // waitPipeClosed fails the test instead of hanging when the background worker never finishes.
@@ -2542,6 +2896,9 @@ func TestClientSideCachingMGet(t *testing.T) {
 
 func TestClientSideCachingJSONMGet(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
+	// JSON.MGET single-key entries share the cache command of the equivalent
+	// JSON.GET, which is length-prefixed since cache keys became unambiguous.
+	jsonGetCmd := cmds.MGetCacheCmd(Cacheable(cmds.NewMGetCompleted([]string{"JSON.MGET", "a1", "$"})))
 	p, mock, cancel, _ := setup(t, ClientOption{})
 	defer cancel()
 
@@ -2594,13 +2951,13 @@ func TestClientSideCachingJSONMGet(t *testing.T) {
 				t.Errorf("unexpected cached mget response, expected %v, got %v", i+1, v.intlen)
 			}
 		}
-		if ttl := p.cache.(*lru).GetTTL("a1", "JSON.GET$"); !roughly(ttl, time.Second) {
+		if ttl := p.cache.(*lru).GetTTL("a1", jsonGetCmd); !roughly(ttl, time.Second) {
 			t.Errorf("unexpected ttl %v", ttl)
 		}
-		if ttl := p.cache.(*lru).GetTTL("a2", "JSON.GET$"); !roughly(ttl, time.Second*2) {
+		if ttl := p.cache.(*lru).GetTTL("a2", jsonGetCmd); !roughly(ttl, time.Second*2) {
 			t.Errorf("unexpected ttl %v", ttl)
 		}
-		if ttl := p.cache.(*lru).GetTTL("a3", "JSON.GET$"); !roughly(ttl, time.Second*3) {
+		if ttl := p.cache.(*lru).GetTTL("a3", jsonGetCmd); !roughly(ttl, time.Second*3) {
 			t.Errorf("unexpected ttl %v", ttl)
 		}
 		if v.IsCacheHit() {
@@ -2643,7 +3000,7 @@ func TestClientSideCachingJSONMGet(t *testing.T) {
 	}()
 
 	for {
-		if p.cache.(*lru).GetTTL("a1", "JSON.GET$") == -2 && p.cache.(*lru).GetTTL("a3", "JSON.GET$") == -2 {
+		if p.cache.(*lru).GetTTL("a1", jsonGetCmd) == -2 && p.cache.(*lru).GetTTL("a3", jsonGetCmd) == -2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -2663,13 +3020,13 @@ func TestClientSideCachingJSONMGet(t *testing.T) {
 	if arr[2].intlen != 30 {
 		t.Errorf("unexpected cached mget response, expected %v, got %v", 30, arr[2].intlen)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a1", "JSON.GET$"); !roughly(ttl, time.Second*10) {
+	if ttl := p.cache.(*lru).GetTTL("a1", jsonGetCmd); !roughly(ttl, time.Second*10) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a2", "JSON.GET$"); !roughly(ttl, time.Second*2) {
+	if ttl := p.cache.(*lru).GetTTL("a2", jsonGetCmd); !roughly(ttl, time.Second*2) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a3", "JSON.GET$"); !roughly(ttl, time.Second*30) {
+	if ttl := p.cache.(*lru).GetTTL("a3", jsonGetCmd); !roughly(ttl, time.Second*30) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
 }
@@ -4504,7 +4861,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub missing unsubReply", func(t *testing.T) {
 		shouldPanic := func(push cmds.Completed) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
@@ -4534,7 +4891,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub missing unsubReply more", func(t *testing.T) {
 		shouldPanic := func(push cmds.Completed) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
@@ -4827,7 +5184,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub Unexpected Subscribe", func(t *testing.T) {
 		shouldPanic := func(push string) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
@@ -5468,6 +5825,28 @@ func TestCloseWithPipeliningAndGracefulPeriodExceeded(t *testing.T) {
 	}()
 	mock.Expect("PING")
 	<-p.close
+}
+
+func TestCloseWithConcurrentWaiter(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	p, _, cancel, _ := setup(t, ClientOption{})
+	// A concurrent Close, or a Do that then sees the pipe stopping, has counted
+	// itself as a waiter before this Close does. So this Close neither starts
+	// the background worker nor can rely on a syncDo to start it.
+	p.incrWaits()
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung without a background worker")
+	}
+	p.decrWaits()
+	<-p.close
+	cancel()
 }
 
 func TestAlreadyCanceledContext(t *testing.T) {
@@ -7522,5 +7901,262 @@ func TestDisableCacheStaticClientTTLDoCache(t *testing.T) {
 		Cacheable(cmds.NewCompleted([]string{"GET", "k"})).ToStaticTTL(), time.Second).ToString()
 	if err != nil || got != "value" {
 		t.Fatalf("got %q / %v", got, err)
+	}
+}
+
+func setupLifetimeNoBg(t *testing.T, lifetime time.Duration) (*pipe, func()) {
+	t.Helper()
+	return setupLifetimePipe(t, lifetime, true, false)
+}
+
+func setupLifetimePipe(t *testing.T, lifetime time.Duration, noBg, peerEOF bool) (*pipe, func()) {
+	t.Helper()
+	client, server := net.Pipe()
+	mock := &redisMock{t: t, buf: bufio.NewReader(server), conn: server}
+	go func() {
+		mock.Expect("HELLO", "3").Reply(slicemsg('%', []RedisMessage{
+			strmsg('+', "proto"), {typ: ':', intlen: 3},
+		}))
+		if peerEOF {
+			server.Close()
+		} else if !noBg {
+			mock.Expect("PING").ReplyString("OK")
+		}
+	}()
+	constructor := newPipe
+	if noBg {
+		constructor = newPipeNoBg
+	}
+	p, err := constructor(context.Background(), func(context.Context) (net.Conn, error) {
+		return client, nil
+	}, &ClientOption{ConnLifetime: lifetime, DisableCache: true, ClientSetInfo: []string{}, AlwaysPipelining: !noBg})
+	if err != nil {
+		client.Close()
+		server.Close()
+		t.Fatal(err)
+	}
+	return p, func() { client.Close(); server.Close() }
+}
+
+func TestLifetimeTimerStopsOnClose(t *testing.T) {
+	for _, peerClosed := range []bool{false, true} {
+		name := "explicit close"
+		if peerClosed {
+			name = "peer EOF"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, mock, closePipe, closeConn := setup(t, ClientOption{ConnLifetime: time.Hour})
+			defer closeConn()
+			defer p.lftmTimer.Stop()
+			if peerClosed {
+				p.background()
+				mock.Close()
+				waitPipeClosed(t, p)
+			} else {
+				closePipe()
+			}
+			if p.lftmTimer.Stop() {
+				t.Fatal("closed pipe still has a pending lifetime timer")
+			}
+			p.ResetTimer()
+			if p.lftmTimer.Stop() {
+				t.Fatal("ResetTimer rearmed a closed pipe")
+			}
+		})
+	}
+}
+
+func TestLifetimeTimerNoBgClose(t *testing.T) {
+	p, closeConn := setupLifetimeNoBg(t, time.Hour)
+	defer closeConn()
+	defer p.lftmTimer.Stop()
+	p.Close()
+	if p.lftmTimer.Stop() {
+		t.Fatal("closed no-background pipe still has a pending lifetime timer")
+	}
+}
+
+func TestLifetimeTimerTinyLifetime(t *testing.T) {
+	for range 200 {
+		p, closeConn := setupLifetimeNoBg(t, time.Nanosecond)
+		deadline := time.Now().Add(time.Second)
+		for p.Error() == nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if p.Error() != errConnExpired {
+			closeConn()
+			t.Fatalf("tiny lifetime did not expire: %v", p.Error())
+		}
+		p.Close()
+		closeConn()
+	}
+}
+
+func TestLifetimeTimerPoolLifecycle(t *testing.T) {
+	var closeConn func()
+	pool := newPool(1, deadFn(), 0, 0, func(context.Context) wire {
+		p, closeFn := setupLifetimeNoBg(t, time.Hour)
+		closeConn = closeFn
+		return p
+	})
+	p := pool.Acquire(context.Background()).(*pipe)
+	defer closeConn()
+	defer pool.Close()
+	if p.lftmTimer.Stop() {
+		t.Fatal("checked-out pipe still has a pending lifetime timer")
+	}
+	pool.Store(p)
+	if !p.lftmTimer.Reset(time.Hour) {
+		t.Fatal("stored pipe has no pending lifetime timer")
+	}
+	if next := pool.Acquire(context.Background()); next != p {
+		t.Fatal("pool did not reuse the pipe")
+	}
+	if p.lftmTimer.Stop() {
+		t.Fatal("reacquired pipe still has a pending lifetime timer")
+	}
+	pool.Store(p)
+	pool.Close()
+	if p.lftmTimer.Stop() {
+		t.Fatal("pool close left a pending lifetime timer")
+	}
+}
+
+func TestLifetimeTimerZeroLifetimeClose(t *testing.T) {
+	p, closeConn := setupLifetimeNoBg(t, 0)
+	defer closeConn()
+	if p.lftmTimer != nil {
+		t.Fatal("zero lifetime created a timer")
+	}
+	p.Close()
+	p.Close()
+	if p.Error() != ErrClosing {
+		t.Fatalf("unexpected close error: %v", p.Error())
+	}
+}
+
+func TestLifetimeTimerConcurrentResetClose(t *testing.T) {
+	for range 100 {
+		p, closeConn := setupLifetimeNoBg(t, time.Hour)
+		done := make(chan struct{})
+		go func() { p.ResetTimer(); close(done) }()
+		p.Close()
+		<-done
+		closeConn()
+		if p.lftmTimer.Stop() {
+			t.Fatal("concurrent ResetTimer rearmed a closed pipe")
+		}
+	}
+}
+
+func TestLifetimeTimerTinyBackgroundLifetime(t *testing.T) {
+	for range 50 {
+		p, closeConn := setupLifetimePipe(t, time.Nanosecond, false, false)
+		waitPipeClosed(t, p)
+		closeConn()
+		if p.Error() != errConnExpired {
+			t.Fatalf("unexpected expiry error: %v", p.Error())
+		}
+		if p.lftmTimer.Stop() {
+			t.Fatal("expired pipe has a pending timer")
+		}
+	}
+}
+
+func TestLifetimeTimerConstructorPeerEOF(t *testing.T) {
+	for range 100 {
+		p, closeConn := setupLifetimePipe(t, time.Hour, false, true)
+		waitPipeClosed(t, p)
+		closeConn()
+		if p.Error() == nil {
+			t.Fatal("peer EOF did not fail pipe")
+		}
+		if p.lftmTimer.Stop() {
+			t.Fatal("constructor left a timer on a failed pipe")
+		}
+	}
+}
+
+func TestLifetimeTimerPoolExpiry(t *testing.T) {
+	var closeConn func()
+	pool := newPool(1, deadFn(), 0, 0, func(context.Context) wire {
+		p, closeFn := setupLifetimeNoBg(t, 100*time.Millisecond)
+		closeConn = closeFn
+		return p
+	})
+	p := pool.Acquire(context.Background()).(*pipe)
+	defer closeConn()
+	defer pool.Close()
+	time.Sleep(150 * time.Millisecond)
+	if p.Error() != nil {
+		t.Fatalf("checked-out pipe expired: %v", p.Error())
+	}
+	pool.Store(p)
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Error() == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if p.Error() != errConnExpired {
+		t.Fatalf("stored pipe did not expire: %v", p.Error())
+	}
+}
+
+// Timer callbacks that fire before _newPipe returns reach the other timers'
+// fields. A due auth refresh whose AUTH fails starts _background, which reads
+// pingTimer and authTimer, and its _exit reads lftmTimer. A tiny lifetime
+// calls Close, which reads authTimer and pingTimer. Run with -race.
+func TestLifetimeTimerCrossTimerConstruction(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		lifetime time.Duration
+		refresh  time.Duration
+	}{
+		{name: "due auth refresh", lifetime: time.Hour, refresh: -time.Second},
+		{name: "tiny lifetime", lifetime: time.Nanosecond, refresh: time.Hour},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for range 500 {
+				client, server := net.Pipe()
+				mock := &redisMock{t: t, buf: bufio.NewReader(server), conn: server}
+				go func() {
+					mock.Expect("HELLO", "3", "AUTH", "default", "pa").Reply(slicemsg('%', []RedisMessage{
+						strmsg('+', "proto"), {typ: ':', intlen: 3},
+					}))
+					server.Close() // fail the refresh AUTH and everything after it
+				}()
+				var calls atomic.Int64
+				p, err := newPipe(context.Background(), func(context.Context) (net.Conn, error) {
+					return client, nil
+				}, &ClientOption{
+					ConnLifetime:     c.lifetime,
+					ConnWriteTimeout: time.Second,
+					Dialer:           net.Dialer{KeepAlive: time.Hour}, // start pingTimer, but never fire it
+					DisableCache:     true,
+					ClientSetInfo:    []string{},
+					AuthCredentialsFn: func(AuthCredentialsContext) (AuthCredentials, error) {
+						if calls.Add(1) == 1 {
+							return AuthCredentials{Password: "pa", RefreshAfter: time.Now().Add(c.refresh)}, nil
+						}
+						return AuthCredentials{Password: "pa2"}, nil
+					},
+				})
+				if err != nil {
+					client.Close()
+					t.Fatal(err)
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for p.Error() == nil && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if p.Error() == nil {
+					t.Fatal("pipe did not fail")
+				}
+				p.Close()
+				client.Close()
+				if p.lftmTimer.Stop() {
+					t.Fatal("failed pipe still has a pending lifetime timer")
+				}
+			}
+		})
 	}
 }

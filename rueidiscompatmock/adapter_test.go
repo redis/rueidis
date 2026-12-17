@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -1828,6 +1829,11 @@ func TestClientClusterCommands(t *testing.T) {
 			return err
 		},
 		func() error {
+			cm.ExpectClientPause(time.Nanosecond).SetVal(true)
+			_, err := rdb.ClientPause(ctx, time.Nanosecond).Result()
+			return err
+		},
+		func() error {
 			cm.ExpectClientUnpause().SetVal(true)
 			_, err := rdb.ClientUnpause(ctx).Result()
 			return err
@@ -2001,6 +2007,10 @@ func TestGenericBitmapScanSortCommands(t *testing.T) {
 			return rdb.Migrate(ctx, "127.0.0.1", 6379, "k", 0, time.Second).Err()
 		},
 		func() error {
+			cm.ExpectMigrate("127.0.0.1", "6379", "k", 0, time.Nanosecond).SetVal("OK")
+			return rdb.Migrate(ctx, "127.0.0.1", 6379, "k", 0, time.Nanosecond).Err()
+		},
+		func() error {
 			cm.ExpectRestore("k", time.Hour, "val").SetVal("OK")
 			return rdb.Restore(ctx, "k", time.Hour, "val").Err()
 		},
@@ -2147,6 +2157,67 @@ func TestListSetHashStringCommands(t *testing.T) {
 		func() error {
 			cm.ExpectSetArgs("k", "v", rueidiscompat.SetArgs{TTL: time.Second, Mode: "NX"}).SetVal("OK")
 			return rdb.SetArgs(ctx, "k", "v", rueidiscompat.SetArgs{TTL: time.Second, Mode: "NX"}).Err()
+		},
+		func() error {
+			cm.ExpectSetArgs("k", "v", rueidiscompat.SetArgs{Mode: "IFEQ", MatchValue: "old", Get: true}).SetVal("old")
+			return rdb.SetArgs(ctx, "k", "v", rueidiscompat.SetArgs{Mode: "IFEQ", MatchValue: "old", Get: true}).Err()
+		},
+		func() error {
+			ip := net.IP{192, 168, 1, 1}
+			cm.ExpectSet("ip", ip, 0).SetVal("OK")
+			ip[3] = 2
+			return rdb.Set(ctx, "ip", net.IP{192, 168, 1, 1}, 0).Err()
+		},
+		func() error {
+			var panicked bool
+			func() {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				cm.ExpectSetArgs("k", "v", rueidiscompat.SetArgs{Mode: "IFEQ", MatchValue: nil, Get: true})
+			}()
+			if !panicked {
+				return errors.New("expected ExpectSetArgs to panic on nil MatchValue")
+			}
+			return nil
+		},
+		func() error {
+			cm.ExpectSetIFEQ("k", "v", "old", 0).SetVal("OK")
+			return rdb.SetIFEQ(ctx, "k", "v", "old", 0).Err()
+		},
+		func() error {
+			cm.ExpectSetIFEQ("k", "v", "old", rueidiscompat.KeepTTL).SetVal("OK")
+			return rdb.SetIFEQ(ctx, "k", "v", "old", rueidiscompat.KeepTTL).Err()
+		},
+		func() error {
+			cm.ExpectSetIFEQ("k", "v", "old", 500*time.Millisecond).SetVal("OK")
+			return rdb.SetIFEQ(ctx, "k", "v", "old", 500*time.Millisecond).Err()
+		},
+		func() error {
+			cm.ExpectSetIFEQ("k", "v", "old", time.Second).SetVal("OK")
+			return rdb.SetIFEQ(ctx, "k", "v", "old", time.Second).Err()
+		},
+		func() error {
+			cm.ExpectSetIFEQGet("k", "v", "old", 0).SetVal("old")
+			_, err := rdb.SetIFEQGet(ctx, "k", "v", "old", 0).Result()
+			return err
+		},
+		func() error {
+			cm.ExpectSetIFEQGet("k", "v", "old", rueidiscompat.KeepTTL).SetVal("old")
+			_, err := rdb.SetIFEQGet(ctx, "k", "v", "old", rueidiscompat.KeepTTL).Result()
+			return err
+		},
+		func() error {
+			cm.ExpectSetIFEQGet("k", "v", "old", 500*time.Millisecond).SetVal("old")
+			_, err := rdb.SetIFEQGet(ctx, "k", "v", "old", 500*time.Millisecond).Result()
+			return err
+		},
+		func() error {
+			cm.ExpectSetIFEQGet("k", "v", "old", time.Second).SetVal("old")
+			_, err := rdb.SetIFEQGet(ctx, "k", "v", "old", time.Second).Result()
+			return err
 		},
 	}
 	runCases(t, cm, cases)
@@ -2652,6 +2723,17 @@ func TestStreamsCommands(t *testing.T) {
 			return err
 		},
 		func() error {
+			cm.ExpectXAutoClaimWithDeleted(&xAutoClaimArgs).SetVal([]rueidiscompat.XMessage{xMsg}, "0-0", []string{"2-0"})
+			_, _, _, err := rdb.XAutoClaimWithDeleted(ctx, xAutoClaimArgs).Result()
+			return err
+		},
+		func() error {
+			noCount := rueidiscompat.XAutoClaimArgs{Stream: xAutoClaimArgs.Stream, Group: xAutoClaimArgs.Group, Consumer: xAutoClaimArgs.Consumer, Start: xAutoClaimArgs.Start}
+			cm.ExpectXAutoClaimWithDeleted(&noCount).SetVal([]rueidiscompat.XMessage{xMsg}, "0-0", nil)
+			_, _, _, err := rdb.XAutoClaimWithDeleted(ctx, noCount).Result()
+			return err
+		},
+		func() error {
 			cm.ExpectXAutoClaimJustID(&xAutoClaimArgs).SetVal([]string{"1-0"}, "0-0")
 			_, _, err := rdb.XAutoClaimJustID(ctx, xAutoClaimArgs).Result()
 			return err
@@ -2986,6 +3068,10 @@ func TestNewExpectedSetErr(t *testing.T) {
 		func() error {
 			cm.ExpectXAutoClaim(&xAutoClaimArgs).SetErr(errAny)
 			return wantAnyErr(rdb.XAutoClaim(ctx, xAutoClaimArgs).Err())
+		},
+		func() error {
+			cm.ExpectXAutoClaimWithDeleted(&xAutoClaimArgs).SetErr(errAny)
+			return wantAnyErr(rdb.XAutoClaimWithDeleted(ctx, xAutoClaimArgs).Err())
 		},
 		func() error {
 			cm.ExpectXAutoClaimJustID(&xAutoClaimArgs).SetErr(errAny)

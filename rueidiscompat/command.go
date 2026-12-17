@@ -27,6 +27,7 @@
 package rueidiscompat
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -450,6 +451,128 @@ func (cmd *StringCmd) String() string {
 	return cmd.val
 }
 
+// Scan parses the reply into val the way go-redis's StringCmd.Scan does. val must be a pointer to a
+// string, []byte, int, int8-int64, uint, uint8-uint64, float32, float64, bool, time.Time (RFC 3339),
+// time.Duration or net.IP, or implement encoding.BinaryUnmarshaler.
+func (cmd *StringCmd) Scan(val any) error {
+	if cmd.err != nil {
+		return cmd.err
+	}
+	return scanString(cmd.val, val)
+}
+
+func scanString(s string, v any) error {
+	switch v := v.(type) {
+	case nil:
+		return errors.New("redis: Scan(nil)")
+	case *string:
+		*v = s
+		return nil
+	case *[]byte:
+		*v = []byte(s)
+		return nil
+	case *int:
+		var err error
+		*v, err = strconv.Atoi(s)
+		return err
+	case *int8:
+		n, err := strconv.ParseInt(s, 10, 8)
+		if err != nil {
+			return err
+		}
+		*v = int8(n)
+		return nil
+	case *int16:
+		n, err := strconv.ParseInt(s, 10, 16)
+		if err != nil {
+			return err
+		}
+		*v = int16(n)
+		return nil
+	case *int32:
+		n, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return err
+		}
+		*v = int32(n)
+		return nil
+	case *int64:
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*v = n
+		return nil
+	case *uint:
+		n, err := strconv.ParseUint(s, 10, 0)
+		if err != nil {
+			return err
+		}
+		*v = uint(n)
+		return nil
+	case *uint8:
+		n, err := strconv.ParseUint(s, 10, 8)
+		if err != nil {
+			return err
+		}
+		*v = uint8(n)
+		return nil
+	case *uint16:
+		n, err := strconv.ParseUint(s, 10, 16)
+		if err != nil {
+			return err
+		}
+		*v = uint16(n)
+		return nil
+	case *uint32:
+		n, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return err
+		}
+		*v = uint32(n)
+		return nil
+	case *uint64:
+		n, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*v = n
+		return nil
+	case *float32:
+		n, err := strconv.ParseFloat(s, 32)
+		if err != nil {
+			return err
+		}
+		*v = float32(n)
+		return nil
+	case *float64:
+		var err error
+		*v, err = strconv.ParseFloat(s, 64)
+		return err
+	case *bool:
+		*v = s == "1"
+		return nil
+	case *time.Time:
+		var err error
+		*v, err = time.Parse(time.RFC3339Nano, s)
+		return err
+	case *time.Duration:
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*v = time.Duration(n)
+		return nil
+	case encoding.BinaryUnmarshaler:
+		return v.UnmarshalBinary([]byte(s))
+	case *net.IP:
+		*v = net.IP(s)
+		return nil
+	default:
+		return fmt.Errorf("redis: can't unmarshal %T (consider implementing BinaryUnmarshaler)", v)
+	}
+}
+
 type BoolCmd struct {
 	baseCmd[bool]
 }
@@ -479,6 +602,7 @@ func (cmd *IntCmd) from(res rueidis.RedisResult) {
 	val, err := res.AsInt64()
 	cmd.SetErr(err)
 	cmd.SetVal(val)
+	cmd.setIsCacheHit(res.IsCacheHit())
 }
 
 func newIntCmd(res rueidis.RedisResult) *IntCmd {
@@ -501,6 +625,7 @@ func (cmd *DurationCmd) from(res rueidis.RedisResult) {
 	cmd.SetErr(err)
 	if val > 0 {
 		cmd.SetVal(time.Duration(val) * cmd.precision)
+		cmd.setIsCacheHit(res.IsCacheHit())
 		return
 	}
 	cmd.SetVal(time.Duration(val))
@@ -549,6 +674,7 @@ func (cmd *SliceCmd) from(res rueidis.RedisResult) {
 			vals[i] = arr
 		}
 		cmd.SetVal(vals)
+		cmd.setIsCacheHit(res.IsCacheHit())
 		return
 	}
 	for i, v := range arr {
@@ -689,6 +815,13 @@ type ZSliceCmd struct {
 
 func (cmd *ZSliceCmd) from(res rueidis.RedisResult) {
 	if cmd.single {
+		// ZPOPMAX and ZPOPMIN without a count reply with an empty array,
+		// instead of a single member and score, when the key doesn't exist.
+		if arr, err := res.ToArray(); err == nil && len(arr) == 0 {
+			cmd.SetVal([]Z{})
+			cmd.setIsCacheHit(res.IsCacheHit())
+			return
+		}
 		s, err := res.AsZScore()
 		if err != nil {
 			cmd.SetErr(err)
@@ -793,6 +926,15 @@ type KeyValueSliceCmd struct {
 
 func (cmd *KeyValueSliceCmd) from(res rueidis.RedisResult) {
 	arr, err := res.ToArray()
+	if len(arr) > 0 && !arr[0].IsArray() {
+		// RESP2 replies with [key, value, ...] instead of [[key, value], ...]
+		kv, err := res.AsStrSlice()
+		for i := 0; i+1 < len(kv); i += 2 {
+			cmd.val = append(cmd.val, KeyValue{Key: kv[i], Value: kv[i+1]})
+		}
+		cmd.SetErr(err)
+		return
+	}
 	for _, a := range arr {
 		kv, _ := a.AsStrSlice()
 		for i := 0; i < len(kv); i += 2 {
@@ -1140,13 +1282,14 @@ func (cmd *XPendingCmd) from(res rueidis.RedisResult) {
 		cmd.SetErr(err)
 		return
 	}
+	// A group without pending entries has nil as its lower and higher IDs and consumers.
 	lower, err := arr[1].ToString()
-	if err != nil {
+	if err != nil && !rueidis.IsRedisNil(err) {
 		cmd.SetErr(err)
 		return
 	}
 	higher, err := arr[2].ToString()
-	if err != nil {
+	if err != nil && !rueidis.IsRedisNil(err) {
 		cmd.SetErr(err)
 		return
 	}
@@ -1156,7 +1299,7 @@ func (cmd *XPendingCmd) from(res rueidis.RedisResult) {
 		Higher: higher,
 	}
 	consumerArr, err := arr[3].ToArray()
-	if err != nil {
+	if err != nil && !rueidis.IsRedisNil(err) {
 		cmd.SetErr(err)
 		return
 	}
@@ -1318,6 +1461,77 @@ func (cmd *XAutoClaimCmd) Result() (messages []XMessage, start string, err error
 	return cmd.val, cmd.start, cmd.err
 }
 
+// XAutoClaimWithDeletedCmd is the result of XAutoClaimWithDeleted: the claimed messages, the next start ID and the
+// IDs of entries that were in the pending list but no longer exist in the stream.
+type XAutoClaimWithDeletedCmd struct {
+	err        error
+	start      string
+	val        []XMessage
+	deletedIDs []string
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) from(res rueidis.RedisResult) {
+	arr, err := res.ToArray()
+	if err != nil {
+		cmd.SetErr(err)
+		return
+	}
+	if len(arr) < 2 {
+		cmd.SetErr(fmt.Errorf("got %d, wanted 2 or 3", len(arr)))
+		return
+	}
+	start, err := arr[0].ToString()
+	if err != nil {
+		cmd.SetErr(err)
+		return
+	}
+	ranges, err := arr[1].AsXRange()
+	if err != nil {
+		cmd.SetErr(err)
+		return
+	}
+	val := make([]XMessage, 0, len(ranges))
+	for _, r := range ranges {
+		val = append(val, newXMessage(r))
+	}
+	var deleted []string
+	if len(arr) > 2 { // the deleted IDs are part of the reply since Redis 7.0
+		if deleted, err = arr[2].AsStrSlice(); err != nil {
+			cmd.SetErr(err)
+			return
+		}
+	}
+	cmd.val, cmd.start, cmd.deletedIDs = val, start, deleted
+}
+
+func newXAutoClaimWithDeletedCmd(res rueidis.RedisResult) *XAutoClaimWithDeletedCmd {
+	cmd := &XAutoClaimWithDeletedCmd{}
+	cmd.from(res)
+	return cmd
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) SetVal(val []XMessage, start string, deletedIDs []string) {
+	cmd.val = val
+	cmd.start = start
+	cmd.deletedIDs = deletedIDs
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) SetErr(err error) {
+	cmd.err = err
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) Val() (messages []XMessage, start string, deletedIDs []string) {
+	return cmd.val, cmd.start, cmd.deletedIDs
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) Err() error {
+	return cmd.err
+}
+
+func (cmd *XAutoClaimWithDeletedCmd) Result() (messages []XMessage, start string, deletedIDs []string, err error) {
+	return cmd.val, cmd.start, cmd.deletedIDs, cmd.err
+}
+
 type XAutoClaimJustIDCmd struct {
 	err   error
 	start string
@@ -1380,7 +1594,8 @@ type XInfoGroup struct {
 	Consumers       int64
 	Pending         int64
 	EntriesRead     int64
-	Lag             int64
+	// Lag is the number of entries not yet delivered to the group, or -1 when the server cannot determine it.
+	Lag int64
 }
 
 type XInfoGroupsCmd struct {
@@ -1414,7 +1629,12 @@ func (cmd *XInfoGroupsCmd) from(res rueidis.RedisResult) {
 			group.EntriesRead, _ = attr.AsInt64()
 		}
 		if attr, ok := info["lag"]; ok {
-			group.Lag, _ = attr.AsInt64()
+			// The server replies nil when it cannot work out the lag; report -1 then, as go-redis does.
+			if attr.IsNil() {
+				group.Lag = -1
+			} else {
+				group.Lag, _ = attr.AsInt64()
+			}
 		}
 		if attr, ok := info["last-delivered-id"]; ok {
 			group.LastDeliveredID, _ = attr.ToString()
@@ -2041,7 +2261,7 @@ func (cmd *ClusterShardsCmd) from(res rueidis.RedisResult) {
 	}
 	val := make([]ClusterShard, 0, len(arr))
 	for _, v := range arr {
-		dict, err := v.ToMap()
+		dict, err := v.AsMap()
 		if err != nil {
 			cmd.SetErr(err)
 			return
@@ -2069,7 +2289,7 @@ func (cmd *ClusterShardsCmd) from(res rueidis.RedisResult) {
 			}
 			shard.Nodes = make([]Node, len(arr))
 			for i := 0; i < len(arr); i++ {
-				nodeMap, err := arr[i].ToMap()
+				nodeMap, err := arr[i].AsMap()
 				if err != nil {
 					cmd.SetErr(err)
 					return
@@ -2357,10 +2577,13 @@ type Sort struct {
 // SetArgs provides arguments for the SetArgs function.
 type SetArgs struct {
 	ExpireAt time.Time
-	Mode     string
-	TTL      time.Duration
-	Get      bool
-	KeepTTL  bool
+	// Mode can be "NX", "XX", "IFEQ" or empty.
+	Mode string
+	TTL  time.Duration
+	Get  bool
+	// MatchValue is compared with the current value when Mode is "IFEQ": the key is set only if they are equal.
+	MatchValue any
+	KeepTTL    bool
 }
 
 // SetCondition is the condition for MSetEX
@@ -2491,6 +2714,52 @@ type XAutoClaimArgs struct {
 	Consumer string
 	MinIdle  time.Duration
 	Count    int64
+}
+
+// XNACK modes. See [XNackArgs.Mode].
+const (
+	XNackModeSilent = "SILENT"
+	XNackModeFail   = "FAIL"
+	XNackModeFatal  = "FATAL"
+)
+
+// XNackArgs represents the arguments for the XNACK command (Redis >= 8.8).
+//
+// XNACK negatively acknowledges one or more messages in a consumer group's
+// Pending Entries List (PEL), releasing them back to the group so they can be
+// redelivered to another consumer via XREADGROUP.
+type XNackArgs struct {
+	Stream string
+	Group  string
+
+	// Mode controls how the delivery counter is adjusted for each NACKed entry.
+	// Must be one of [XNackModeSilent], [XNackModeFail], or [XNackModeFatal]:
+	//   - SILENT: the consumer is shutting down or experiencing internal errors
+	//     unrelated to the message. The delivery counter is decremented by 1,
+	//     undoing the increment that happened when the message was delivered.
+	//   - FAIL: the consumer could not process the message (e.g. insufficient
+	//     memory), but another consumer might succeed. The delivery counter is
+	//     left unchanged.
+	//   - FATAL: the message is invalid or suspected malicious. The delivery
+	//     counter is set to MAXINT, which will immediately move the message to
+	//     the Dead Letter Queue (DLQ) if one is configured for the group.
+	Mode string
+
+	// IDs is the list of message IDs to NACK. All IDs must already be in the
+	// group's PEL (i.e. previously delivered via XREADGROUP), unless Force is set.
+	IDs []string
+
+	// RetryCount sets the delivery counter to an explicit value, overriding the
+	// counter adjustment that would otherwise be applied by Mode.
+	// Leave nil to let Mode control the counter (the common case).
+	RetryCount *uint64
+
+	// Force allows NACKing message IDs that are not yet in the group's PEL,
+	// creating new unowned NACKed PEL entries for them directly.
+	// This is analogous to the FORCE flag in XCLAIM.
+	// Primarily used internally by Redis during AOF rewrite to reconstruct
+	// NACKed entries, but can also be used to manually inject entries.
+	Force bool
 }
 
 type XMessage struct {
@@ -3026,7 +3295,7 @@ type TopKInfoCmd struct {
 
 func (cmd *TopKInfoCmd) from(res rueidis.RedisResult) {
 	info := TopKInfo{}
-	m, err := res.ToMap()
+	m, err := res.AsMap()
 	if err != nil {
 		cmd.err = err
 		return

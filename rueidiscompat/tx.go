@@ -3,6 +3,7 @@ package rueidiscompat
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/redis/rueidis"
@@ -125,7 +126,12 @@ func newTx(client rueidis.DedicatedClient, cancel func()) *tx {
 type tx struct {
 	CoreCmdable
 	cancel func()
+	once   sync.Once
 }
+
+// unwatchTimeout bounds the UNWATCH sent by tx.Close, so an unresponsive
+// server cannot hold the dedicated connection until the connection timeout.
+const unwatchTimeout = time.Second
 
 func (t *tx) Watch(ctx context.Context, keys ...string) *StatusCmd {
 	ret := &StatusCmd{}
@@ -143,8 +149,21 @@ func (t *tx) Unwatch(ctx context.Context, _ ...string) *StatusCmd {
 	return ret
 }
 
-func (t *tx) Close(_ context.Context) error {
-	t.cancel()
+// Close clears any watched keys and releases the dedicated connection.
+// UNWATCH runs even if ctx is already done, but with its own short deadline.
+// If it fails, the keys may still be watched, so the connection is closed
+// instead of going back to the pool. Like go-redis, Close returns nil.
+func (t *tx) Close(ctx context.Context) error {
+	t.once.Do(func() {
+		client := t.CoreCmdable.(*Compat).client
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unwatchTimeout)
+		err := client.Do(uctx, client.B().Unwatch().Build()).Error()
+		cancel()
+		if err != nil {
+			client.Close()
+		}
+		t.cancel()
+	})
 	return nil
 }
 

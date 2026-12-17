@@ -24,7 +24,11 @@ func ParseURL(str string) (opt ClientOption, err error) {
 		return opt, err
 	}
 	parseAddr := func(hostport string) (host string, addr string) {
-		host, port, _ := net.SplitHostPort(hostport)
+		host, port, err := net.SplitHostPort(hostport)
+		if err != nil && hostport != "" {
+			// no port in the address, e.g. "replica.example" or "[::1]": the whole string is the host
+			host, port = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"), ""
+		}
 		if host == "" {
 			host = u.Hostname()
 		}
@@ -62,7 +66,7 @@ func ParseURL(str string) (opt ClientOption, err error) {
 		opt.Password, _ = u.User.Password()
 	}
 	if u.Scheme != "unix" {
-		if ps := strings.Split(u.Path, "/"); len(ps) == 2 {
+		if ps := strings.Split(u.Path, "/"); len(ps) == 2 && ps[1] != "" {
 			if opt.SelectDB, err = strconv.Atoi(ps[1]); err != nil {
 				return opt, fmt.Errorf("redis: invalid database number: %q", ps[1])
 			}

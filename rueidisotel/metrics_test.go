@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -674,4 +675,206 @@ func TestLabeler(t *testing.T) {
 			t.Error("command error metric should have operation=LPOP attribute")
 		}
 	})
+}
+
+func TestHistogramOptionBuckets(t *testing.T) {
+	bounds := func(t *testing.T, metrics metricdata.ResourceMetrics, name string) []float64 {
+		t.Helper()
+		h, ok := findMetric(metrics, name).(metricdata.Histogram[float64])
+		if !ok || len(h.DataPoints) == 0 {
+			t.Fatalf("%s: no histogram points", name)
+		}
+		return h.DataPoints[0].Bounds
+	}
+	run := func(t *testing.T, opts ...Option) metricdata.ResourceMetrics {
+		t.Helper()
+		mr := metric.NewManualReader()
+		c, err := NewClient(
+			rueidis.ClientOption{
+				InitAddress: []string{"127.0.0.1:6379"},
+				DialCtxFn: func(ctx context.Context, dst string, dialer *net.Dialer, _ *tls.Config) (conn net.Conn, err error) {
+					return dialer.DialContext(ctx, "tcp", dst)
+				},
+			},
+			append([]Option{WithMeterProvider(metric.NewMeterProvider(metric.WithReader(mr)))}, opts...)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := c.Do(context.Background(), c.B().Ping().Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+		metrics := metricdata.ResourceMetrics{}
+		if err := mr.Collect(context.Background(), &metrics); err != nil {
+			t.Fatal(err)
+		}
+		return metrics
+	}
+
+	t.Run("applies to command and dial latency", func(t *testing.T) {
+		buckets := []float64{.0001, .001, .01}
+		metrics := run(t, WithHistogramOption(HistogramOption{Buckets: buckets}))
+		for _, name := range []string{"rueidis_command_duration_seconds", "rueidis_dial_latency"} {
+			if got := bounds(t, metrics, name); !slices.Equal(got, buckets) {
+				t.Errorf("%s buckets = %v, want %v", name, got, buckets)
+			}
+		}
+	})
+
+	t.Run("defaults without the option", func(t *testing.T) {
+		metrics := run(t)
+		for _, name := range []string{"rueidis_command_duration_seconds", "rueidis_dial_latency"} {
+			if got := bounds(t, metrics, name); !slices.Equal(got, defaultHistogramBuckets) {
+				t.Errorf("%s buckets = %v, want the defaults %v", name, got, defaultHistogramBuckets)
+			}
+		}
+	})
+}
+
+func TestCacheSourceMetricAttr(t *testing.T) {
+	t.Run("DoCache and DoMultiCache duration sources", func(t *testing.T) {
+		client, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:6379"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mxp := metric.NewManualReader()
+		meterProvider := metric.NewMeterProvider(metric.WithReader(mxp))
+
+		oclient := WithClient(client, WithMeterProvider(meterProvider))
+		defer oclient.Close()
+
+		ctx := context.Background()
+
+		// DoCache miss, then hit
+		oclient.DoCache(ctx, oclient.B().Get().Key("src:1").Cache(), time.Minute)
+		oclient.DoCache(ctx, oclient.B().Get().Key("src:1").Cache(), time.Minute)
+
+		// DoMultiCache all miss, then all hit
+		oclient.DoMultiCache(
+			ctx,
+			rueidis.CT(oclient.B().Get().Key("src:2").Cache(), time.Minute),
+			rueidis.CT(oclient.B().Get().Key("src:3").Cache(), time.Minute),
+		)
+		oclient.DoMultiCache(
+			ctx,
+			rueidis.CT(oclient.B().Get().Key("src:2").Cache(), time.Minute),
+			rueidis.CT(oclient.B().Get().Key("src:3").Cache(), time.Minute),
+		)
+
+		// DoMultiCache partly cached: src:2 is cached, src:4 is not; the call
+		// still waits for the server, so it is tagged as remote
+		oclient.DoMultiCache(
+			ctx,
+			rueidis.CT(oclient.B().Get().Key("src:2").Cache(), time.Minute),
+			rueidis.CT(oclient.B().Get().Key("src:4").Cache(), time.Minute),
+		)
+
+		metrics := metricdata.ResourceMetrics{}
+		if err := mxp.Collect(ctx, &metrics); err != nil {
+			t.Fatal(err)
+		}
+
+		if n := histogramSampleCountWithCacheSource(metrics, "rueidis_command_duration_seconds", "remote"); n != 3 {
+			t.Errorf("db.cache.source=remote samples: got %d, want 3", n)
+		}
+		if n := histogramSampleCountWithCacheSource(metrics, "rueidis_command_duration_seconds", "local"); n != 2 {
+			t.Errorf("db.cache.source=local samples: got %d, want 2", n)
+		}
+	})
+
+	t.Run("DoCache non-Redis error counts as remote", func(t *testing.T) {
+		client, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:6379"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mxp := metric.NewManualReader()
+		meterProvider := metric.NewMeterProvider(metric.WithReader(mxp))
+
+		oclient := WithClient(client, WithMeterProvider(meterProvider))
+		defer oclient.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		oclient.DoCache(ctx, oclient.B().Get().Key("src:err:1").Cache(), time.Minute)
+
+		metrics := metricdata.ResourceMetrics{}
+		if err := mxp.Collect(context.Background(), &metrics); err != nil {
+			t.Fatal(err)
+		}
+
+		if n := histogramSampleCountWithCacheSource(metrics, "rueidis_command_duration_seconds", "remote"); n != 1 {
+			t.Errorf("db.cache.source=remote samples: got %d, want 1", n)
+		}
+	})
+
+	t.Run("DoCache duration source with operation attr", func(t *testing.T) {
+		client, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:6379"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mxp := metric.NewManualReader()
+		meterProvider := metric.NewMeterProvider(metric.WithReader(mxp))
+
+		oclient := WithClient(client, WithMeterProvider(meterProvider), WithOperationMetricAttr())
+		defer oclient.Close()
+
+		ctx := context.Background()
+
+		oclient.DoCache(ctx, oclient.B().Get().Key("src:op:1").Cache(), time.Minute)
+		oclient.DoCache(ctx, oclient.B().Get().Key("src:op:1").Cache(), time.Minute)
+
+		metrics := metricdata.ResourceMetrics{}
+		if err := mxp.Collect(ctx, &metrics); err != nil {
+			t.Fatal(err)
+		}
+
+		if !histogramHasAttrPair(metrics, "rueidis_command_duration_seconds", "operation", "GET", "db.cache.source", "remote") {
+			t.Error("command duration metric should have a data point with operation=GET and db.cache.source=remote")
+		}
+		if !histogramHasAttrPair(metrics, "rueidis_command_duration_seconds", "operation", "GET", "db.cache.source", "local") {
+			t.Error("command duration metric should have a data point with operation=GET and db.cache.source=local")
+		}
+	})
+}
+
+func histogramSampleCountWithCacheSource(metrics metricdata.ResourceMetrics, name, source string) uint64 {
+	m := findMetric(metrics, name)
+	if m == nil {
+		return 0
+	}
+	data, ok := m.(metricdata.Histogram[float64])
+	if !ok {
+		return 0
+	}
+	var count uint64
+	for _, dp := range data.DataPoints {
+		if v, ok := dp.Attributes.Value(cacheSource); ok && v == attribute.StringValue(source) {
+			count += dp.Count
+		}
+	}
+	return count
+}
+
+func histogramHasAttrPair(metrics metricdata.ResourceMetrics, name, k1, v1, k2, v2 string) bool {
+	m := findMetric(metrics, name)
+	if m == nil {
+		return false
+	}
+	data, ok := m.(metricdata.Histogram[float64])
+	if !ok {
+		return false
+	}
+	for _, dp := range data.DataPoints {
+		a1, ok1 := dp.Attributes.Value(attribute.Key(k1))
+		a2, ok2 := dp.Attributes.Value(attribute.Key(k2))
+		if ok1 && a1 == attribute.StringValue(v1) && ok2 && a2 == attribute.StringValue(v2) {
+			return true
+		}
+	}
+	return false
 }

@@ -880,6 +880,12 @@ func newSentinelOpt(opt *ClientOption) *ClientOption {
 	o.Password = o.Sentinel.Password
 	o.ClientName = o.Sentinel.ClientName
 	o.Dialer = o.Sentinel.Dialer
+	if o.Dialer.Timeout == 0 {
+		o.Dialer.Timeout = DefaultDialTimeout
+	}
+	if o.Dialer.KeepAlive == 0 {
+		o.Dialer.KeepAlive = DefaultTCPKeepAlive
+	}
 	o.TLSConfig = o.Sentinel.TLSConfig
 	o.SelectDB = 0 // https://github.com/redis/rueidis/issues/138
 	return &o
