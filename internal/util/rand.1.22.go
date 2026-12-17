@@ -13,6 +13,10 @@ func FastRand(n int) int {
 	return rand.IntN(n)
 }
 
+func FastRand64(n int64) int64 {
+	return rand.Int64N(n)
+}
+
 func RandomBytes() []byte {
 	val := make([]byte, 24)
 	binary.BigEndian.PutUint64(val[0:8], rand.Uint64())

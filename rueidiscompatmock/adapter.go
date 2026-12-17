@@ -5,6 +5,7 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"regexp"
 	"sort"
@@ -35,6 +36,8 @@ type ClientMock interface {
 	ExpectGet(key string) *ExpectedString
 	ExpectSet(key string, value any, expiration time.Duration) *ExpectedStatus
 	ExpectSetNX(key string, value any, expiration time.Duration) *ExpectedBool
+	ExpectSetIFEQ(key string, value any, matchValue any, expiration time.Duration) *ExpectedStatus
+	ExpectSetIFEQGet(key string, value any, matchValue any, expiration time.Duration) *ExpectedString
 	ExpectGetSet(key string, value any) *ExpectedString
 	ExpectAppend(key, value string) *ExpectedInt
 	ExpectStrLen(key string) *ExpectedInt
@@ -321,6 +324,7 @@ type ClientMock interface {
 	ExpectXAck(stream, group string, ids ...string) *ExpectedInt
 	ExpectXAdd(args any) *ExpectedString
 	ExpectXAutoClaim(args any) *ExpectedXAutoClaim
+	ExpectXAutoClaimWithDeleted(args any) *ExpectedXAutoClaimWithDeleted
 	ExpectXAutoClaimJustID(args any) *ExpectedXAutoClaimJustID
 	ExpectXClaim(args any) *ExpectedXMessageSlice
 	ExpectXClaimJustID(args any) *ExpectedStringSlice
@@ -816,6 +820,8 @@ func str(arg any) string {
 		return v.Format(time.RFC3339Nano)
 	case time.Duration:
 		return strconv.FormatInt(v.Nanoseconds(), 10)
+	case net.IP:
+		return string(v)
 	case encoding.BinaryMarshaler:
 		if data, err := v.MarshalBinary(); err == nil {
 			return rueidis.BinaryString(data)
@@ -837,6 +843,40 @@ func (m *clientMock) ExpectSet(key string, value any, expiration time.Duration) 
 func (m *clientMock) ExpectSetNX(key string, value any, expiration time.Duration) *ExpectedBool {
 	e := m.push(setNXMatcher(key, value, expiration), mock.Result(mock.RedisBool(true)))
 	return &ExpectedBool{exp: e}
+}
+
+func (m *clientMock) ExpectSetIFEQ(key string, value any, matchValue any, expiration time.Duration) *ExpectedStatus {
+	cond := m.raw.B().Set().Key(key).Value(str(value)).Ifeq(str(matchValue))
+	var cmd rueidis.Completed
+	switch {
+	case expiration == rueidiscompat.KeepTTL:
+		cmd = cond.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = cond.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = cond.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = cond.Build()
+	}
+	e := m.push(match(cmd.Commands()...), defaultStatusResult())
+	return &ExpectedStatus{exp: e}
+}
+
+func (m *clientMock) ExpectSetIFEQGet(key string, value any, matchValue any, expiration time.Duration) *ExpectedString {
+	get := m.raw.B().Set().Key(key).Value(str(value)).Ifeq(str(matchValue)).Get()
+	var cmd rueidis.Completed
+	switch {
+	case expiration == rueidiscompat.KeepTTL:
+		cmd = get.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = get.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = get.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = get.Build()
+	}
+	e := m.push(match(cmd.Commands()...), mock.Result(mock.RedisNil()))
+	return &ExpectedString{exp: e}
 }
 
 func (m *clientMock) ExpectGetSet(key string, value any) *ExpectedString {
@@ -2663,6 +2703,11 @@ func (m *clientMock) ExpectSetArgs(key string, value any, a rueidiscompat.SetArg
 	switch mode := strings.ToUpper(a.Mode); mode {
 	case "XX", "NX":
 		cmdBuilder = cmdBuilder.Args(mode)
+	case "IFEQ":
+		if a.MatchValue == nil {
+			panic("redis: SetArgs with Mode IFEQ requires non-nil MatchValue")
+		}
+		cmdBuilder = cmdBuilder.Args(mode, str(a.MatchValue))
 	case "":
 	default:
 		panic(fmt.Sprintf("invalid mode for SET: %s", a.Mode))
@@ -3540,6 +3585,18 @@ func (m *clientMock) ExpectXAutoClaim(args any) *ExpectedXAutoClaim {
 	}
 	e := m.push(match(cmd.Commands()...), defaultArrayResult())
 	return &ExpectedXAutoClaim{exp: e}
+}
+
+func (m *clientMock) ExpectXAutoClaimWithDeleted(args any) *ExpectedXAutoClaimWithDeleted {
+	a := normalizeXAutoClaimArgs(args)
+	var cmd rueidis.Completed
+	if a.Count > 0 {
+		cmd = m.raw.B().Xautoclaim().Key(a.Stream).Group(a.Group).Consumer(a.Consumer).MinIdleTime(strconv.FormatInt(formatMs(a.MinIdle), 10)).Start(a.Start).Count(a.Count).Build()
+	} else {
+		cmd = m.raw.B().Xautoclaim().Key(a.Stream).Group(a.Group).Consumer(a.Consumer).MinIdleTime(strconv.FormatInt(formatMs(a.MinIdle), 10)).Start(a.Start).Build()
+	}
+	e := m.push(match(cmd.Commands()...), defaultArrayResult())
+	return &ExpectedXAutoClaimWithDeleted{exp: e}
 }
 
 func (m *clientMock) ExpectXAutoClaimJustID(args any) *ExpectedXAutoClaimJustID {

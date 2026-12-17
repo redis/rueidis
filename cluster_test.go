@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"reflect"
 	"sort"
 	"strconv"
@@ -11695,7 +11696,7 @@ func clusterClientWithConnCount(n int) *clusterClient {
 	for i := 0; i < n; i++ {
 		conns[fmt.Sprintf("%d", i)] = connrole{}
 	}
-	return &clusterClient{conns: conns}
+	return &clusterClient{conns: conns, opt: &ClientOption{}}
 }
 
 func TestClusterClientRefreshClosesConnAddedWhileUnlocked(t *testing.T) {
@@ -13166,5 +13167,1038 @@ func TestClusterWaitForPrimaryKeylessBatchHasNoRoute(t *testing.T) {
 		}, slots...); err != ErrNoSlot {
 			t.Fatalf("expected ErrNoSlot for keyless batch without a writable route, got %v", err)
 		}
+	}
+}
+
+// Tests for learning the new owner of a slot from MOVED replies.
+
+// newMovedTestClient returns a client of the topology slotsMultiResp: slots 0-8192 on 127.0.0.1:0 with the replica
+// 127.0.1.1:1, and slots 8193-16383 on 127.0.2.1:0 with the replica 127.0.3.1:1. conns gives the connection of each
+// address; other addresses get one shared connection. With sendToReplicas, read-only commands go to replicas.
+func newMovedTestClient(t *testing.T, conns map[string]*mockConn, sendToReplicas bool) *clusterClient {
+	t.Helper()
+	release := make(chan struct{})
+	var refreshed int32
+	topology := func(cmd Completed) RedisResult {
+		// the first refresh builds the slot map; later (lazy) refreshes are held until the test
+		// is done so they cannot overwrite the slot map while the test inspects it.
+		if atomic.AddInt32(&refreshed, 1) > 1 {
+			<-release
+		}
+		return slotsMultiResp
+	}
+	other := &mockConn{DoOverride: map[string]func(cmd Completed) RedisResult{"CLUSTER SLOTS": topology}}
+	for _, n := range conns {
+		n.DoOverride = other.DoOverride
+	}
+	opt := &ClientOption{InitAddress: []string{"127.0.0.1:0"}}
+	if sendToReplicas {
+		opt.SendToReplicas = func(cmd Completed) bool { return cmd.IsReadOnly() }
+	}
+	client, err := newClusterClient(
+		opt,
+		func(dst string, opt *ClientOption) conn {
+			if n, ok := conns[dst]; ok {
+				return n
+			}
+			return other
+		},
+		newRetryer(defaultRetryDelayFn),
+	)
+	if err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	t.Cleanup(func() {
+		close(release)
+		client.Close()
+	})
+	return client
+}
+
+// TestClusterClientRedirectToExistingConn checks slot learning when the connection to the node a redirect names
+// already exists: MOVED routes the slot there, except with ReplicaOnly, and ASK never changes the route. It also
+// checks the other two ways MOVED is followed: to a new connection, and to a reconnection to the same address.
+func TestClusterClientRedirectToExistingConn(t *testing.T) {
+	t.Run("MOVED", func(t *testing.T) {
+		var ownerCalls, targetCalls int32
+		owner := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			atomic.AddInt32(&ownerCalls, 1)
+			return NewResult(strmsg('-', "MOVED 5061 127.0.2.1:0"), nil)
+		}}
+		target := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			atomic.AddInt32(&targetCalls, 1)
+			return NewResult(strmsg('+', "OK"), nil)
+		}}
+		client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": owner, "127.0.2.1:0": target}, false)
+
+		get := client.B().Get().Key("bar").Build()
+		if get.Slot() != 5061 {
+			t.Fatalf("test key must hash to slot 5061, got %d", get.Slot())
+		}
+		if client._pick(5061, false) != owner {
+			t.Fatal("slot 5061 should start on 127.0.0.1:0")
+		}
+
+		// the first command is redirected; the conn to the new owner already exists
+		if v, err := client.Do(context.Background(), get).ToString(); err != nil || v != "OK" {
+			t.Fatalf("unexpected %v %v", v, err)
+		}
+		if client._pick(5061, false) != target {
+			t.Fatal("MOVED to an existing conn should update the slot owner")
+		}
+		if client._pick(5062, false) != owner {
+			t.Fatal("other slots must keep their owner")
+		}
+		if n := client.sc.suppressing(); n != 1 {
+			t.Fatalf("MOVED should schedule a topology refresh, got %d pending", n)
+		}
+
+		// the following commands go to the new owner directly
+		for i := 0; i < 10; i++ {
+			if v, err := client.Do(context.Background(), client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+				t.Fatalf("unexpected %v %v", v, err)
+			}
+		}
+		if n := atomic.LoadInt32(&ownerCalls); n != 1 {
+			t.Fatalf("old owner should be asked once, got %d", n)
+		}
+		if n := atomic.LoadInt32(&targetCalls); n != 11 {
+			t.Fatalf("new owner should serve all 11 commands, got %d", n)
+		}
+
+		// with ReplicaOnly the slot map points to replicas, so MOVED, which names the primary, must not replace them
+		client.opt.ReplicaOnly = true
+		client.mu.Lock()
+		client.wslots[5061] = owner
+		client.mu.Unlock()
+		if v, err := client.Do(context.Background(), client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+			t.Fatalf("unexpected %v %v", v, err)
+		}
+		if client._pick(5061, false) != owner {
+			t.Fatal("with ReplicaOnly, MOVED must not replace the replica route of the slot")
+		}
+	})
+
+	t.Run("ASK", func(t *testing.T) {
+		owner := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			return NewResult(strmsg('-', "ASK 5061 127.0.2.1:0"), nil)
+		}}
+		target := &mockConn{DoMultiFn: func(multi ...Completed) *redisresults {
+			return &redisresults{s: []RedisResult{NewResult(strmsg('+', "OK"), nil), NewResult(strmsg('+', "OK"), nil)}}
+		}}
+		client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": owner, "127.0.2.1:0": target}, false)
+
+		if v, err := client.Do(context.Background(), client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+			t.Fatalf("unexpected %v %v", v, err)
+		}
+		if client._pick(5061, false) != owner {
+			t.Fatal("ASK is temporary and must not change the slot owner")
+		}
+		// The slot map is still right during the migration, so ASK does not schedule a refresh, unlike MOVED.
+		if n := client.sc.suppressing(); n != 0 {
+			t.Fatalf("ASK should not schedule a topology refresh, got %d pending", n)
+		}
+	})
+
+	// A MOVED that names the address of the node that answered it makes the client reconnect to that address, as a
+	// failover behind the same hostname can require; the slot is routed to the new connection.
+	t.Run("MOVED to the same address", func(t *testing.T) {
+		var redirected atomic.Bool
+		owner := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			if redirected.CompareAndSwap(false, true) {
+				return NewResult(strmsg('-', "MOVED 5061 127.0.0.1:0"), nil)
+			}
+			return NewResult(strmsg('+', "OK"), nil)
+		}}
+		conns := map[string]*mockConn{"127.0.0.1:0": owner}
+		client := newMovedTestClient(t, conns, false)
+		fresh := &mockConn{DoOverride: owner.DoOverride, DoFn: func(cmd Completed) RedisResult {
+			return NewResult(strmsg('+', "OK"), nil)
+		}}
+		client.mu.Lock()
+		conns["127.0.0.1:0"] = fresh // the next connection made to the address
+		client.mu.Unlock()
+		if v, err := client.Do(context.Background(), client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+			t.Fatalf("unexpected %v %v", v, err)
+		}
+		if client._pick(5061, false) != fresh {
+			t.Fatal("the slot should route to the new connection to the address")
+		}
+	})
+
+	// With SendToReplicas, reads go to the replica of the slot's shard, which redirects them after the handover.
+	// MOVED routes both the writes and the reads of the slot to the new owner until the next refresh, whether the
+	// connection to it exists already or is created by the redirect, and also when only the reads are behind.
+	t.Run("MOVED with SendToReplicas", func(t *testing.T) {
+		var movedTo atomic.Value
+		movedTo.Store("127.0.2.1:0")
+		var replicaCalls, targetCalls, freshCalls int32
+		replica := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			atomic.AddInt32(&replicaCalls, 1)
+			return NewResult(strmsg('-', "MOVED 5061 "+movedTo.Load().(string)), nil)
+		}}
+		serve := func(calls *int32) *mockConn {
+			return &mockConn{DoFn: func(cmd Completed) RedisResult {
+				atomic.AddInt32(calls, 1)
+				return NewResult(strmsg('+', "OK"), nil)
+			}}
+		}
+		owner, target, fresh := &mockConn{}, serve(&targetCalls), serve(&freshCalls)
+		client := newMovedTestClient(t, map[string]*mockConn{
+			"127.0.0.1:0": owner, "127.0.1.1:1": replica, "127.0.2.1:0": target, "127.0.4.1:0": fresh,
+		}, true)
+		if client._pick(5061, true) != replica || client._pick(5061, false) != owner {
+			t.Fatal("slot 5061 should start with its reads on 127.0.1.1:1 and its writes on 127.0.0.1:0")
+		}
+		read := func() {
+			t.Helper()
+			for i := 0; i < 3; i++ {
+				if v, err := client.Do(context.Background(), client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+					t.Fatalf("unexpected %v %v", v, err)
+				}
+			}
+		}
+
+		read() // the connection to the new owner exists
+		if client._pick(5061, false) != target || client._pick(5061, true) != target {
+			t.Fatal("MOVED should route the writes and the reads of the slot to the new owner")
+		}
+		if r, n := atomic.LoadInt32(&replicaCalls), atomic.LoadInt32(&targetCalls); r != 1 || n != 3 {
+			t.Fatalf("the replica should redirect one read and the new owner serve all three, got %d and %d", r, n)
+		}
+
+		// a later handover to a primary the client is not connected to yet
+		client.mu.Lock()
+		client.wslots[5061], client.rslots[5061] = owner, nodes{{Addr: "127.0.1.1:1", conn: replica}}
+		client.mu.Unlock()
+		movedTo.Store("127.0.4.1:0")
+		read()
+		if client._pick(5061, false) != fresh || client._pick(5061, true) != fresh {
+			t.Fatal("MOVED to a new connection should route the writes and the reads of the slot to it")
+		}
+		if r, n := atomic.LoadInt32(&replicaCalls), atomic.LoadInt32(&freshCalls); r != 2 || n != 3 {
+			t.Fatalf("the replica should redirect one more read and the new owner serve all three, got %d and %d", r, n)
+		}
+
+		// the writes already go to the primary that MOVED names, but the reads still go to a replica that no longer
+		// serves the slot, such as one moved to another shard
+		client.mu.Lock()
+		client.wslots[5061], client.rslots[5061] = target, nodes{{Addr: "127.0.1.1:1", conn: replica}}
+		client.mu.Unlock()
+		movedTo.Store("127.0.2.1:0")
+		read()
+		if client._pick(5061, false) != target || client._pick(5061, true) != target {
+			t.Fatal("MOVED should route the reads of the slot to the node it names also when the writes already go there")
+		}
+		if r, n := atomic.LoadInt32(&replicaCalls), atomic.LoadInt32(&targetCalls); r != 3 || n != 6 {
+			t.Fatalf("the replica should redirect one more read and the primary serve all three: got %d and %d calls in all, want 3 and 6", r, n)
+		}
+	})
+}
+
+// Tests for the delay of a lazy topology refresh, and for failovers with a mocked cluster.
+
+// swNode is a node in a CLUSTER SHARDS reply built by swShardsReply.
+type swNode struct {
+	addr   string // host:port
+	role   string // "master" or "replica"
+	health string // "online", "fail", ...
+}
+
+// swShard is a shard in a CLUSTER SHARDS reply built by swShardsReply.
+type swShard struct {
+	nodes    []swNode
+	from, to int64
+}
+
+func swPrimary(addr string) swNode { return swNode{addr: addr, role: "master", health: "online"} }
+func swReplica(addr string) swNode { return swNode{addr: addr, role: "replica", health: "online"} }
+
+func swShardsReply(shards ...swShard) RedisResult {
+	reply := make([]RedisMessage, 0, len(shards))
+	for _, s := range shards {
+		members := make([]RedisMessage, 0, len(s.nodes))
+		for _, n := range s.nodes {
+			host, port, _ := net.SplitHostPort(n.addr)
+			p, _ := strconv.ParseInt(port, 10, 64)
+			members = append(members, slicemsg(typeMap, []RedisMessage{
+				strmsg(typeBlobString, "id"), strmsg(typeBlobString, n.addr),
+				strmsg(typeBlobString, "port"), {typ: typeInteger, intlen: p},
+				strmsg(typeBlobString, "ip"), strmsg(typeBlobString, host),
+				strmsg(typeBlobString, "endpoint"), strmsg(typeBlobString, host),
+				strmsg(typeBlobString, "role"), strmsg(typeBlobString, n.role),
+				strmsg(typeBlobString, "replication-offset"), {typ: typeInteger, intlen: 1},
+				strmsg(typeBlobString, "health"), strmsg(typeBlobString, n.health),
+			}))
+		}
+		reply = append(reply, slicemsg(typeMap, []RedisMessage{
+			strmsg(typeBlobString, "slots"), slicemsg(typeArray, []RedisMessage{
+				{typ: typeInteger, intlen: s.from}, {typ: typeInteger, intlen: s.to},
+			}),
+			strmsg(typeBlobString, "nodes"), slicemsg(typeArray, members),
+		}))
+	}
+	return NewResult(slicemsg(typeArray, reply), nil)
+}
+
+// swKeysInSlots returns n keys whose slots are in [from, to].
+func swKeysInSlots(n int, from, to uint16) []string {
+	b := cmds.NewBuilder(cmds.InitSlot)
+	keys := make([]string, 0, n)
+	for i := 0; len(keys) < n; i++ {
+		k := "key" + strconv.Itoa(i)
+		if cmd := b.Get().Key(k).Build(); cmd.Slot() >= from && cmd.Slot() <= to {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func swIsClusterShards(cmd Completed) bool {
+	c := cmd.Commands()
+	return len(c) == 2 && c[0] == "CLUSTER" && c[1] == "SHARDS"
+}
+
+const (
+	swAddr1 = "10.0.0.1:6379" // primary of slots 0-8191
+	swAddr2 = "10.0.0.2:6379" // primary of slots 8192-16383, fails
+	swAddr3 = "10.0.0.3:6379" // replica of swAddr2, promoted in its place
+)
+
+var (
+	swHealthy = []swShard{
+		{from: 0, to: 8191, nodes: []swNode{swPrimary(swAddr1)}},
+		{from: 8192, to: 16383, nodes: []swNode{swPrimary(swAddr2), swReplica(swAddr3)}},
+	}
+	// swFailingOver has no online primary for slots 8192-16383, so they have no node in the slot map.
+	swFailingOver = []swShard{
+		{from: 0, to: 8191, nodes: []swNode{swPrimary(swAddr1)}},
+		{from: 8192, to: 16383, nodes: []swNode{{addr: swAddr2, role: "master", health: "fail"}, swReplica(swAddr3)}},
+	}
+)
+
+// swCluster serves CLUSTER SHARDS from a topology that tests change, and answers other commands with the
+// address of the node that served them, or with MOVED/CLUSTERDOWN when redirect is set and that node is not the
+// online primary of the command's slot.
+type swCluster struct {
+	topology  RedisResult
+	shards    []swShard
+	refreshes int             // CLUSTER SHARDS received
+	down      map[string]bool // commands to these nodes fail as if their connection could not be dialed
+	moved     int             // MOVED replies sent
+	unserved  int             // commands sent to a live node for a slot with no online primary
+	redirect  bool            // when set, a node answers commands for slots it does not own with MOVED or CLUSTERDOWN
+	mu        sync.Mutex
+}
+
+// setDown makes commands to addr fail as if the node had crashed.
+func (m *swCluster) setDown(addr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.down == nil {
+		m.down = map[string]bool{}
+	}
+	m.down[addr] = true
+}
+
+func newSWCluster(shards []swShard) *swCluster {
+	return &swCluster{topology: swShardsReply(shards...), shards: shards}
+}
+
+func (m *swCluster) setTopology(shards []swShard) {
+	reply := swShardsReply(shards...)
+	m.mu.Lock()
+	m.topology = reply
+	m.shards = shards
+	m.mu.Unlock()
+}
+
+func (m *swCluster) movedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.moved
+}
+
+func (m *swCluster) unservedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.unserved
+}
+
+// swPrimaryOf returns the address of the online primary of slot in shards, or "".
+func swPrimaryOf(shards []swShard, slot uint16) string {
+	for _, s := range shards {
+		if int64(slot) < s.from || int64(slot) > s.to {
+			continue
+		}
+		for _, n := range s.nodes {
+			if n.role == "master" && n.health == "online" {
+				return n.addr
+			}
+		}
+	}
+	return ""
+}
+
+func (m *swCluster) refreshCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.refreshes
+}
+
+func (m *swCluster) do(addr string, cmd Completed) RedisResult {
+	if !swIsClusterShards(cmd) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.down[addr] {
+			return NewErrorResult(&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")})
+		}
+		if m.redirect && cmd.Slot() != cmds.InitSlot {
+			switch owner := swPrimaryOf(m.shards, cmd.Slot()); {
+			case owner == "":
+				m.unserved++
+				return NewResult(strmsg(typeSimpleErr, "CLUSTERDOWN Hash slot not served"), nil)
+			case owner != addr:
+				m.moved++
+				return NewResult(strmsg(typeSimpleErr, "MOVED "+strconv.Itoa(int(cmd.Slot()))+" "+owner), nil)
+			}
+		}
+		return NewResult(strmsg(typeBlobString, addr), nil)
+	}
+	m.mu.Lock()
+	m.refreshes++
+	topology := m.topology
+	m.mu.Unlock()
+	return topology
+}
+
+func (m *swCluster) connFn(dst string, _ *ClientOption) conn {
+	return &mockConn{
+		AddrFn:    func() string { return dst },
+		VersionFn: func() int { return 8 }, // CLUSTER SHARDS
+		DoFn:      func(cmd Completed) RedisResult { return m.do(dst, cmd) },
+		DoCacheFn: func(cmd Cacheable, _ time.Duration) RedisResult { return m.do(dst, Completed(cmd)) },
+		DoMultiFn: func(multi ...Completed) *redisresults {
+			resps := make([]RedisResult, len(multi))
+			for i, cmd := range multi {
+				resps[i] = m.do(dst, cmd)
+			}
+			return &redisresults{s: resps}
+		},
+		DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+			resps := make([]RedisResult, len(multi))
+			for i, ct := range multi {
+				resps[i] = m.do(dst, Completed(ct.Cmd))
+			}
+			return &redisresults{s: resps}
+		},
+	}
+}
+
+// newSWClient returns a client that refreshes from one discovery endpoint, like the clients this is for.
+func newSWClient(t *testing.T, m *swCluster, opt ClusterOption) *clusterClient {
+	t.Helper()
+	opt.PreferInitAddressRefresh = true
+	client, err := newClusterClient(
+		&ClientOption{InitAddress: []string{"discovery:6379"}, ClusterOption: opt},
+		m.connFn, newRetryer(defaultRetryDelayFn),
+	)
+	if err != nil {
+		t.Fatalf("newClusterClient: %v", err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// The random delay of a lazy refresh grows with the size of the cluster, and stays below ShardsRefreshInterval when
+// that is set and shorter.
+func TestClusterRefreshStartDelayShardsRefreshInterval(t *testing.T) {
+	for _, tc := range []struct {
+		nodes    int
+		interval time.Duration
+		bound    time.Duration
+	}{
+		{nodes: 6, bound: time.Second},
+		{nodes: 6, interval: 100 * time.Millisecond, bound: 100 * time.Millisecond},
+		{nodes: 6, interval: 10 * time.Second, bound: time.Second},
+		{nodes: 225, interval: 3 * time.Second, bound: 3 * time.Second},
+		{nodes: 1000, bound: 30 * time.Second},
+		{nodes: 1000, interval: 2 * time.Second, bound: 2 * time.Second},
+	} {
+		c := clusterClientWithConnCount(tc.nodes)
+		c.opt.ClusterOption.ShardsRefreshInterval = tc.interval
+		var longest time.Duration
+		for i := 0; i < 1000; i++ {
+			d := c.clusterRefreshStartDelay()
+			if d < 0 || d >= tc.bound {
+				t.Fatalf("%d nodes, ShardsRefreshInterval %v: delay %v, want below %v", tc.nodes, tc.interval, d, tc.bound)
+			}
+			longest = max(longest, d)
+		}
+		if longest < tc.bound/2 {
+			t.Errorf("%d nodes, ShardsRefreshInterval %v: the longest of 1000 delays was %v, want them spread up to %v",
+				tc.nodes, tc.interval, longest, tc.bound)
+		}
+	}
+}
+
+// A ShardsRefreshInterval tick starts a lazy refresh whose random delay stays within the interval, so that the
+// client refreshes about once per interval also in a large cluster, where the delay of a lazy refresh is up to 30s.
+// A tick that comes while the previous refresh is still pending is dropped, so a refresh can take up to two
+// intervals: the test asks for 3 refreshes in 8 intervals.
+func TestClusterPeriodicRefreshFollowsInterval(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	const (
+		every = 300 * time.Millisecond
+		run   = 8 * every
+	)
+	large := append([]swShard(nil), swHealthy...)
+	members := append([]swNode(nil), large[1].nodes...)
+	for i := 0; i < 1000; i++ { // replicas, so that the client knows a cluster of 1000 nodes
+		members = append(members, swReplica(fmt.Sprintf("10.0.1.%d:%d", i/250, 6379+i%250)))
+	}
+	large[1].nodes = members
+	m := newSWCluster(large)
+	client := newSWClient(t, m, ClusterOption{ShardsRefreshInterval: every})
+	if d := client.clusterRefreshMaxDelay(); d != 30*time.Second {
+		t.Fatalf("the client should know a cluster of 1000 nodes, with lazy refreshes delayed up to 30s, got %v", d)
+	}
+	time.Sleep(run)
+	client.Close() // stops the ticks before the leak check
+	if n := m.refreshCount() - 1; n < 3 {
+		t.Fatalf("got %d periodic refreshes in %v, want about one per %v", n, run, every)
+	}
+	for client.sc.suppressing() != 0 {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestClusterFailoverScenarios runs Do, DoMulti, DoCache and DoMultiCache from concurrent goroutines through a
+// crash, a crash with the promotion held, a planned failover and a slot migration. It checks that no command
+// outlives its context, that the only errors are dial errors, ErrNoSlot and timeouts, that no command for a slot
+// without an online primary reaches a live node, that the planned failover and the migration send MOVED replies,
+// and that the commands sent after the cluster settles succeed.
+func TestClusterFailoverScenarios(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	const (
+		reqTimeout = 300 * time.Millisecond
+		// How long after the last step every command must succeed: the errors schedule a lazy refresh, which starts
+		// after a random delay of up to 1s in this small cluster, plus a margin for slow machines.
+		settle = time.Second + 300*time.Millisecond
+		// How long the requests go on after that, so that the late check has requests to check.
+		observe = 800 * time.Millisecond
+	)
+	promoted := []swShard{
+		{from: 0, to: 8191, nodes: []swNode{swPrimary(swAddr1)}},
+		{from: 8192, to: 16383, nodes: []swNode{swPrimary(swAddr3), {addr: swAddr2, role: "replica", health: "fail"}}},
+	}
+	plannedOver := []swShard{
+		{from: 0, to: 8191, nodes: []swNode{swPrimary(swAddr1)}},
+		{from: 8192, to: 16383, nodes: []swNode{swPrimary(swAddr3), swReplica(swAddr2)}},
+	}
+	migrated := []swShard{ // slots 8192-8291 moved to a primary added to scale out
+		{from: 0, to: 8191, nodes: []swNode{swPrimary(swAddr1)}},
+		{from: 8192, to: 8291, nodes: []swNode{swPrimary("10.0.0.4:6379")}},
+		{from: 8292, to: 16383, nodes: []swNode{swPrimary(swAddr2), swReplica(swAddr3)}},
+	}
+	type step struct {
+		at time.Duration
+		do func(m *swCluster)
+	}
+	scenarios := []struct {
+		name  string
+		steps []step
+		moved bool // the clients get MOVED replies
+	}{
+		{name: "crash", steps: []step{
+			{100 * time.Millisecond, func(m *swCluster) { m.setDown(swAddr2) }},
+			{300 * time.Millisecond, func(m *swCluster) { m.setTopology(swFailingOver) }},
+			{500 * time.Millisecond, func(m *swCluster) { m.setTopology(promoted) }},
+		}},
+		{name: "promotion held", steps: []step{
+			{100 * time.Millisecond, func(m *swCluster) { m.setDown(swAddr2) }},
+			{150 * time.Millisecond, func(m *swCluster) { m.setTopology(swFailingOver) }},
+			{900 * time.Millisecond, func(m *swCluster) { m.setTopology(promoted) }},
+		}},
+		{name: "planned failover", moved: true, steps: []step{
+			{100 * time.Millisecond, func(m *swCluster) { m.setTopology(plannedOver) }},
+		}},
+		{name: "migration", moved: true, steps: []step{
+			{100 * time.Millisecond, func(m *swCluster) { m.setTopology(migrated) }},
+		}},
+	}
+	affected := append(swKeysInSlots(15, 8292, 16383), swKeysInSlots(5, 8192, 8291)...) // 5 in the slots that migrate
+	healthy := swKeysInSlots(5, 0, 8191)
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			m := newSWCluster(swHealthy)
+			m.redirect = true
+			client := newSWClient(t, m, ClusterOption{})
+			start := time.Now()
+			// The steps run in order from one goroutine, and the cluster counts as settled a fixed time after the last
+			// one is done, so that a stalled scheduler can neither reorder the steps nor shorten the settle time.
+			var settledAt atomic.Int64 // from start; 0 until the last step is done
+			go func() {
+				for _, st := range sc.steps {
+					time.Sleep(st.at - time.Since(start))
+					st.do(m)
+				}
+				settledAt.Store(int64(time.Since(start) + settle))
+			}()
+			settled := func(at time.Time) bool {
+				s := settledAt.Load()
+				return s > 0 && at.Sub(start) > time.Duration(s)
+			}
+			running := func() bool {
+				s := settledAt.Load()
+				return s == 0 || time.Since(start) < time.Duration(s)+observe
+			}
+			var (
+				mu          sync.Mutex
+				failures    = map[string]int{}
+				late        []string
+				afterSettle atomic.Int64 // requests started after the cluster settled
+			)
+			fail := func(what string, err error, began time.Time) {
+				mu.Lock()
+				defer mu.Unlock()
+				key := what + ": " + err.Error()
+				if settled(began) {
+					late = append(late, fmt.Sprintf("%s at +%v", key, began.Sub(start).Round(time.Millisecond)))
+				}
+				failures[key]++
+			}
+			check := func(what string, began time.Time, errs ...error) {
+				if took := time.Since(began); took > reqTimeout+100*time.Millisecond {
+					t.Errorf("%s took %v, longer than its %v context", what, took, reqTimeout)
+				}
+				for _, err := range errs {
+					if err == nil || IsRedisNil(err) {
+						continue
+					}
+					var opErr *net.OpError
+					switch {
+					case errors.Is(err, ErrNoSlot), errors.Is(err, context.DeadlineExceeded), errors.As(err, &opErr):
+					default:
+						t.Errorf("%s: unexpected error %v", what, err)
+					}
+					fail(what, err, began)
+				}
+			}
+			var wg sync.WaitGroup
+			for g := 0; g < 20; g++ {
+				wg.Add(1)
+				go func(g int) {
+					defer wg.Done()
+					b := client.B()
+					for i := 0; running(); i++ {
+						k := affected[(g+i)%len(affected)]
+						if i%7 == 6 {
+							k = healthy[(g+i)%len(healthy)]
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+						began := time.Now()
+						if settled(began) {
+							afterSettle.Add(1)
+						}
+						switch i % 5 {
+						case 0:
+							check("Do GET", began, client.Do(ctx, b.Get().Key(k).Build()).Error())
+						case 1:
+							check("Do SET", began, client.Do(ctx, b.Set().Key(k).Value("v").Build()).Error())
+						case 2:
+							rs := client.DoMulti(ctx, b.Get().Key(k).Build(), b.Get().Key(affected[(g+i+1)%len(affected)]).Build(), b.Set().Key(k).Value("v").Build())
+							check("DoMulti", began, rs[0].Error(), rs[1].Error(), rs[2].Error())
+						case 3:
+							check("DoCache", began, client.DoCache(ctx, b.Get().Key(k).Cache(), time.Minute).Error())
+						case 4:
+							rs := client.DoMultiCache(ctx, CT(b.Get().Key(k).Cache(), time.Minute), CT(b.Get().Key(affected[(g+i+2)%len(affected)]).Cache(), time.Minute))
+							check("DoMultiCache", began, rs[0].Error(), rs[1].Error())
+						}
+						cancel()
+					}
+				}(g)
+			}
+			wg.Wait()
+			for _, l := range late {
+				t.Errorf("failed after the cluster settled: %s", l)
+			}
+			if afterSettle.Load() == 0 {
+				t.Error("no request started after the cluster settled, so nothing checked that requests succeed again")
+			}
+			if sc.moved && m.movedCount() == 0 {
+				t.Error("no MOVED reply, so nothing checked that the clients follow and learn from them")
+			}
+			if n := m.unservedCount(); n != 0 {
+				t.Errorf("sent %d commands to a live node for a slot without an online primary", n)
+			}
+			t.Logf("%d refreshes, %d MOVED replies, failures %v", m.refreshCount(), m.movedCount(), failures)
+		})
+	}
+}
+
+// A command redirected twice in a row, because the node it was sent to is two moves behind, follows both
+// redirects.
+func TestClusterClientMovedTwoHops(t *testing.T) {
+	var calls [3]atomic.Int64
+	serve := func(i int, reply string) *mockConn {
+		return &mockConn{DoFn: func(cmd Completed) RedisResult {
+			calls[i].Add(1)
+			if reply == "" {
+				return NewResult(strmsg('+', "OK"), nil)
+			}
+			return NewResult(strmsg('-', reply), nil)
+		}}
+	}
+	// the slot map says 127.0.0.1:0, which says 127.0.2.1:0, which says 127.0.1.1:1
+	client := newMovedTestClient(t, map[string]*mockConn{
+		"127.0.0.1:0": serve(0, "MOVED 5061 127.0.2.1:0"),
+		"127.0.2.1:0": serve(1, "MOVED 5061 127.0.1.1:1"),
+		"127.0.1.1:1": serve(2, ""),
+	}, false)
+	// the lazy refresh is held until the test ends, so a command that waited for it would fail with the deadline
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if v, err := client.Do(ctx, client.B().Get().Key("bar").Build()).ToString(); err != nil || v != "OK" {
+		t.Fatalf("got (%q, %v), want OK", v, err)
+	}
+	if calls[0].Load() != 1 || calls[1].Load() != 1 || calls[2].Load() != 1 {
+		t.Fatalf("got calls %d/%d/%d, want one each", calls[0].Load(), calls[1].Load(), calls[2].Load())
+	}
+}
+
+// MOVED replies for many slots can name a node that the client has no connection to yet, all at once. The first
+// redirect connects to the node, and the others can find that connection only when they take the lock: they must
+// still route their slots to it. The race is narrow, so the test runs it 200 times.
+func TestClusterClientConcurrentMovedToNewNode(t *testing.T) {
+	const n = 64
+	b := cmds.NewBuilder(cmds.InitSlot)
+	var keys []string
+	seen := map[uint16]bool{}
+	for i := 0; len(keys) < n; i++ {
+		k := "key" + strconv.Itoa(i)
+		if cmd := b.Get().Key(k).Build(); cmd.Slot() <= 8192 && !seen[cmd.Slot()] { // slots of 127.0.0.1:0
+			seen[cmd.Slot()] = true
+			keys = append(keys, k)
+		}
+	}
+	for round := 0; round < 200; round++ {
+		release := make(chan struct{})
+		arrived := make(chan struct{}, n)
+		owner := &mockConn{DoFn: func(cmd Completed) RedisResult {
+			select {
+			case arrived <- struct{}{}:
+			default:
+			}
+			<-release // answer every command at once, so that their redirects race
+			return NewResult(strmsg('-', "MOVED "+strconv.Itoa(int(cmd.Slot()))+" 127.0.4.1:0"), nil)
+		}}
+		target := &mockConn{DoFn: func(cmd Completed) RedisResult { return NewResult(strmsg('+', "OK"), nil) }}
+		client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": owner, "127.0.4.1:0": target}, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		errs := make(chan error, n)
+		for _, k := range keys {
+			wg.Add(1)
+			go func(k string) {
+				defer wg.Done()
+				if err := client.Do(ctx, client.B().Get().Key(k).Build()).Error(); err != nil {
+					errs <- err
+				}
+			}(k)
+		}
+		abort := func() {
+			cancel()
+			close(release)
+			client.Close()
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			wait := time.NewTimer(time.Second)
+			select {
+			case <-done:
+				wait.Stop()
+			case <-wait.C:
+			}
+		}
+		timer := time.NewTimer(10 * time.Second)
+		for i := 0; i < n; {
+			select {
+			case <-arrived:
+				i++
+			case err := <-errs:
+				timer.Stop()
+				abort()
+				t.Fatalf("round %d: unexpected err %v", round, err)
+			case <-timer.C:
+				for i < n {
+					select {
+					case <-arrived:
+						i++
+					default:
+						var firstErr error
+						select {
+						case firstErr = <-errs:
+						default:
+						}
+						abort()
+						if firstErr != nil {
+							t.Fatalf("round %d: only %d of %d commands reached the old owner (err: %v)", round, i, n, firstErr)
+						}
+						t.Fatalf("round %d: only %d of %d commands reached the old owner", round, i, n)
+					}
+				}
+			}
+		}
+		timer.Stop()
+		close(release)
+		wg.Wait()
+		cancel()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: unexpected err %v", round, err)
+		}
+		for _, k := range keys {
+			if cmd := client.B().Get().Key(k).Build(); client._pick(cmd.Slot(), false) != target {
+				t.Fatalf("round %d: slot %d should route to the node named by MOVED", round, cmd.Slot())
+			}
+		}
+	}
+}
+
+// A command can get MOVED from the node that its slot was routed to when it was sent, after another command or a
+// refresh has routed the slot elsewhere. The client follows the late redirect, but keeps the newer route.
+func TestClusterClientLateMovedKeepsNewerRoute(t *testing.T) {
+	for _, reads := range []bool{false, true} {
+		name := "write route"
+		if reads {
+			name = "read route"
+		}
+		t.Run(name, func(t *testing.T) {
+			sent, reply := make(chan struct{}), make(chan struct{})
+			late := &mockConn{DoFn: func(cmd Completed) RedisResult {
+				close(sent)
+				<-reply
+				return NewResult(strmsg('-', "MOVED 5061 127.0.3.1:1"), nil) // what the node knew when it answered
+			}}
+			var namedCalls atomic.Int64
+			named := &mockConn{DoFn: func(cmd Completed) RedisResult {
+				namedCalls.Add(1)
+				return NewResult(strmsg('+', "OK"), nil)
+			}}
+			newer := &mockConn{DoFn: func(cmd Completed) RedisResult { return NewResult(strmsg('+', "OK"), nil) }}
+			from := "127.0.0.1:0" // the primary of slot 5061 or, when reads go to replicas, its replica
+			if reads {
+				from = "127.0.1.1:1"
+			}
+			client := newMovedTestClient(t, map[string]*mockConn{from: late, "127.0.3.1:1": named, "127.0.2.1:0": newer}, reads)
+			done := make(chan RedisResult, 1)
+			go func() { done <- client.Do(context.Background(), client.B().Get().Key("bar").Build()) }()
+			<-sent // the command is at the node; meanwhile another command routes the slot to a newer node
+			client.mu.Lock()
+			client.wslots[5061] = newer
+			if reads {
+				client.rslots[5061] = nodes{{Addr: "127.0.2.1:0", conn: newer}}
+			}
+			client.mu.Unlock()
+			close(reply)
+			if v, err := (<-done).ToString(); err != nil || v != "OK" {
+				t.Fatalf("unexpected %v %v", v, err)
+			}
+			if n := namedCalls.Load(); n != 1 {
+				t.Fatalf("the late redirect should still be followed, got %d calls to the node it names", n)
+			}
+			if client._pick(5061, false) != newer || (reads && client._pick(5061, true) != newer) {
+				t.Fatal("a late MOVED must not replace the newer route of the slot")
+			}
+		})
+	}
+}
+
+// After Close, a redirect installs no connection, which Close could no longer close. The command goes back to the
+// connection that sent the redirect, which fails with ErrClosing.
+func TestClusterClientRedirectAfterClose(t *testing.T) {
+	owner := &mockConn{}
+	conns := map[string]*mockConn{"127.0.0.1:0": owner}
+	client := newMovedTestClient(t, conns, false)
+	client.Close()
+	client.mu.Lock()
+	conns["127.0.0.1:0"] = &mockConn{DoOverride: owner.DoOverride} // what a reconnection to the address would get
+	client.mu.Unlock()
+	if cc := client.redirectOrNew("127.0.4.1:0", owner, 5061, RedirectMove); cc != owner {
+		t.Fatalf("MOVED to a new node: got %v, want the connection that sent the redirect", cc)
+	}
+	if cc := client.redirectOrNew("127.0.0.1:0", owner, 5061, RedirectMove); cc != owner {
+		t.Fatalf("MOVED to the same address: got %v, want the connection that sent the redirect", cc)
+	}
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	if _, ok := client.conns["127.0.4.1:0"]; ok || client.conns["127.0.0.1:0"].conn != owner {
+		t.Fatal("no connection may be installed after Close")
+	}
+	if client.wslots[5061] != owner {
+		t.Fatal("the route of the slot should stay as it was")
+	}
+}
+
+// With ReplicaOnly the slot map points to replicas, so a MOVED reply to SSUBSCRIBE, which names a primary, leaves the
+// route to the topology refresh: the retry goes to the replica route of the slot again.
+func TestClusterClientReceiveMovedReplicaOnly(t *testing.T) {
+	var calls atomic.Int64
+	replica := &mockConn{ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(PubSubMessage)) error {
+		if calls.Add(1) == 1 {
+			return NewResult(strmsg('-', "MOVED 5061 127.0.4.1:0"), nil).Error() // a primary the client has no connection to
+		}
+		return nil
+	}}
+	client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": replica}, false)
+	client.opt.ReplicaOnly = true
+	client.mu.Lock()
+	client.wslots[5061] = replica // the replica route of the slot
+	client.mu.Unlock()
+	if err := client.Receive(context.Background(), client.B().Ssubscribe().Channel("bar").Build(), func(PubSubMessage) {}); err != nil {
+		t.Fatalf("unexpected err %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("the replica route was asked %d times, want 2: the retry should go to it again", n)
+	}
+	if client._pick(5061, false) != replica {
+		t.Fatal("with ReplicaOnly, MOVED must not replace the replica route of the slot")
+	}
+}
+
+// DisableRetry stops Receive from retrying after MOVED, but the client still learns the new owner of the slot, like
+// Do, so that the next subscription goes there.
+func TestClusterClientReceiveMovedDisableRetry(t *testing.T) {
+	var ownerCalls, targetCalls atomic.Int64
+	owner := &mockConn{ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(PubSubMessage)) error {
+		ownerCalls.Add(1)
+		return NewResult(strmsg('-', "MOVED 5061 127.0.2.1:0"), nil).Error()
+	}}
+	target := &mockConn{ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(PubSubMessage)) error {
+		targetCalls.Add(1)
+		return nil
+	}}
+	client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": owner, "127.0.2.1:0": target}, false)
+	client.retry = false // DisableRetry
+	err := client.Receive(context.Background(), client.B().Ssubscribe().Channel("bar").Build(), func(PubSubMessage) {})
+	if ve, ok := err.(*RedisError); !ok {
+		t.Fatalf("got %v, want the MOVED reply: retries are disabled", err)
+	} else if _, moved := ve.IsMoved(); !moved {
+		t.Fatalf("got %v, want the MOVED reply: retries are disabled", err)
+	}
+	if client._pick(5061, false) != target {
+		t.Fatal("the slot should route to the new owner named by MOVED, also without retries")
+	}
+	if err := client.Receive(context.Background(), client.B().Ssubscribe().Channel("bar").Build(), func(PubSubMessage) {}); err != nil {
+		t.Fatalf("the next subscription failed: %v", err)
+	}
+	if o, n := ownerCalls.Load(), targetCalls.Load(); o != 1 || n != 1 {
+		t.Fatalf("the old owner was asked %d times and the new one %d, want 1 and 1", o, n)
+	}
+}
+
+// Transactions, scripts, multi-key commands, DoMultiCache and sharded pub/sub learn the new owner of the slot from
+// MOVED too.
+func TestClusterClientComplexCommandsLearnFromMoved(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	moved := NewResult(strmsg('-', "MOVED 5061 127.0.2.1:0"), nil)
+	ok := NewResult(strmsg('+', "OK"), nil)
+	execAbort := NewResult(strmsg('-', "EXECABORT Transaction discarded because of previous errors."), nil)
+	newNodes := func() (owner, target *mockConn, ownerCalls *atomic.Int64) {
+		ownerCalls = &atomic.Int64{}
+		owner = &mockConn{
+			DoFn: func(cmd Completed) RedisResult { ownerCalls.Add(1); return moved },
+			DoMultiFn: func(multi ...Completed) *redisresults {
+				ownerCalls.Add(1)
+				resps := make([]RedisResult, len(multi))
+				for i, cmd := range multi {
+					switch {
+					case isMulti(cmd):
+						resps[i] = ok
+					case isExec(cmd):
+						resps[i] = execAbort // the commands queued after MULTI were redirected
+					default:
+						resps[i] = moved
+					}
+				}
+				return &redisresults{s: resps}
+			},
+			DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+				ownerCalls.Add(1)
+				resps := make([]RedisResult, len(multi))
+				for i := range multi {
+					resps[i] = moved
+				}
+				return &redisresults{s: resps}
+			},
+			ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(PubSubMessage)) error {
+				ownerCalls.Add(1)
+				return moved.Error()
+			},
+		}
+		target = &mockConn{
+			DoFn: func(cmd Completed) RedisResult { return ok },
+			DoMultiFn: func(multi ...Completed) *redisresults {
+				resps := make([]RedisResult, len(multi))
+				for i := range multi {
+					resps[i] = ok
+				}
+				return &redisresults{s: resps}
+			},
+			DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+				resps := make([]RedisResult, len(multi))
+				for i := range multi {
+					resps[i] = ok
+				}
+				return &redisresults{s: resps}
+			},
+			ReceiveFn: func(ctx context.Context, subscribe Completed, fn func(PubSubMessage)) error { return nil },
+		}
+		return owner, target, ownerCalls
+	}
+	for _, tc := range []struct {
+		send func(client *clusterClient) error
+		name string
+	}{
+		{name: "transaction", send: func(client *clusterClient) error {
+			b := client.B()
+			for _, r := range client.DoMulti(context.Background(), b.Multi().Build(), b.Set().Key("bar").Value("v").Build(), b.Exec().Build()) {
+				if err := r.Error(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{name: "script", send: func(client *clusterClient) error {
+			return client.Do(context.Background(), client.B().Eval().Script("return 1").Numkeys(1).Key("bar").Build()).Error()
+		}},
+		{name: "multi-key in one slot", send: func(client *clusterClient) error {
+			return client.Do(context.Background(), client.B().Mget().Key("{bar}a", "{bar}b").Build()).Error()
+		}},
+		{name: "DoMultiCache", send: func(client *clusterClient) error {
+			return client.DoMultiCache(context.Background(), CT(client.B().Get().Key("bar").Cache(), time.Minute))[0].Error()
+		}},
+		{name: "sharded pub/sub", send: func(client *clusterClient) error {
+			return client.Receive(context.Background(), client.B().Ssubscribe().Channel("bar").Build(), func(PubSubMessage) {})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, target, ownerCalls := newNodes()
+			client := newMovedTestClient(t, map[string]*mockConn{"127.0.0.1:0": owner, "127.0.2.1:0": target}, false)
+			for i := 0; i < 3; i++ {
+				if err := tc.send(client); err != nil {
+					t.Fatalf("attempt %d: unexpected err %v", i, err)
+				}
+			}
+			if n := ownerCalls.Load(); n != 1 {
+				t.Fatalf("the old owner was asked %d times, want once: the slot should be learned from its MOVED", n)
+			}
+			if client._pick(5061, false) != target {
+				t.Fatal("the slot should route to the new owner")
+			}
+		})
 	}
 }

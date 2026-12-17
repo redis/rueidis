@@ -219,6 +219,42 @@ func testAdapterTxPipeline(resp3 bool) {
 			pipe.GetToBuffer(ctx, "key", make([]byte, 10))
 		}).To(Panic())
 	})
+
+	It("returns no error when there are no commands", func() {
+		err := adapter.Watch(ctx, func(tx Tx) error {
+			_, err := tx.TxPipelined(ctx, func(Pipeliner) error { return nil })
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		v, err := adapter.Ping(ctx).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("PONG"))
+	})
+
+	It("should exec bulks", func() {
+		const N = 20000
+
+		err := adapter.Watch(ctx, func(tx Tx) error {
+			cmds, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+				for i := 0; i < N; i++ {
+					pipe.Incr(ctx, "key")
+				}
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(cmds)).To(Equal(N))
+			for _, cmd := range cmds {
+				Expect(cmd.Err()).NotTo(HaveOccurred())
+			}
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		num, err := adapter.Get(ctx, "key").Int64()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(num).To(Equal(int64(N)))
+	})
 }
 
 func TestWatchUnwatchesAfterCallback(t *testing.T) {
