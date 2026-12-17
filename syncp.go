@@ -221,8 +221,9 @@ func (r *conncount) ResetLen(n int) {
 type connretry struct {
 	m          map[conn]*retry
 	n          int
-	RetryDelay time.Duration // NOTE: This is not thread-safe.
-	Redirects  uint32        // NOTE: This is not thread-safe.
+	RetryDelay time.Duration  // NOTE: This is not thread-safe.
+	Redirects  uint32         // NOTE: This is not thread-safe.
+	Unknown    []unknownMoved // NOTE: This is not thread-safe.
 }
 
 func (r *connretry) Capacity() int {
@@ -233,13 +234,16 @@ func (r *connretry) ResetLen(n int) {
 	clear(r.m)
 	r.Redirects = 0
 	r.RetryDelay = time.Duration(-1) // No retry.
+	clear(r.Unknown)
+	r.Unknown = r.Unknown[:0]
 }
 
 type connretrycache struct {
 	m          map[conn]*retrycache
 	n          int
-	RetryDelay time.Duration // NOTE: This is not thread-safe.
-	Redirects  uint32        // NOTE: This is not thread-safe.
+	RetryDelay time.Duration  // NOTE: This is not thread-safe.
+	Redirects  uint32         // NOTE: This is not thread-safe.
+	Unknown    []unknownMoved // NOTE: This is not thread-safe.
 }
 
 func (r *connretrycache) Capacity() int {
@@ -250,4 +254,6 @@ func (r *connretrycache) ResetLen(n int) {
 	clear(r.m)
 	r.Redirects = 0
 	r.RetryDelay = time.Duration(-1) // No retry.
+	clear(r.Unknown)
+	r.Unknown = r.Unknown[:0]
 }

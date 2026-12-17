@@ -12,6 +12,8 @@ import (
 type flight struct {
 	err error
 	ch  chan struct{}
+	now chan struct{} // closes when a delayed run should start immediately
+	cut bool          // guarded by call.mu
 }
 
 type call struct {
@@ -32,26 +34,51 @@ type call struct {
 // unresolved. clusterClient.pick reported the same failure as ErrNoSlot rather
 // than the refresh error behind it.
 func (c *call) Do(ctx context.Context, fn func() error) error {
+	return c.join(ctx, fn, false)
+}
+
+// DoNow joins or starts a background run, ending a pending DelayDo delay immediately.
+// Each caller can stop waiting without cancelling the shared run.
+func (c *call) DoNow(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.join(ctx, fn, true)
+}
+
+func (c *call) join(ctx context.Context, fn func() error, now bool) error {
 	c.mu.Lock()
 	c.cn++
 	fl := c.fl
-	if fl != nil {
+	if fl == nil {
+		fl = &flight{ch: make(chan struct{})}
+		c.fl = fl
 		c.mu.Unlock()
-		if ctxCh := ctx.Done(); ctxCh != nil {
-			select {
-			case <-fl.ch:
-			case <-ctxCh:
-				return ctx.Err()
-			}
-		} else {
-			<-fl.ch
+		if !now {
+			return c.do(fl, fn)
 		}
-		return fl.err
+		// The caller starting a foreground refresh must be able to cancel its
+		// wait too. The shared work continues for any other callers.
+		go c.do(fl, fn)
+	} else {
+		// Capture and wake the same flight under the lock. Calling Do after waking
+		// could start a second run if the first finished before Do acquired the lock.
+		if now && fl.now != nil && !fl.cut {
+			fl.cut = true
+			close(fl.now)
+		}
+		c.mu.Unlock()
 	}
-	fl = &flight{ch: make(chan struct{})}
-	c.fl = fl
-	c.mu.Unlock()
-	return c.do(fl, fn)
+	if ctxCh := ctx.Done(); ctxCh != nil {
+		select {
+		case <-fl.ch:
+		case <-ctxCh:
+			return ctx.Err()
+		}
+	} else {
+		<-fl.ch
+	}
+	return fl.err
 }
 
 // DelayDo sleeps for delay then runs fn, deduping concurrent callers via singleflight.
@@ -61,12 +88,17 @@ func (c *call) DelayDo(delay time.Duration, fn func() error) {
 		c.mu.Unlock()
 		return
 	}
-	fl := &flight{ch: make(chan struct{})}
+	fl := &flight{ch: make(chan struct{}), now: make(chan struct{})}
 	c.fl = fl
 	c.cn++
 	c.mu.Unlock()
 	go func(delay time.Duration, fl *flight, fn func() error) {
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-fl.now:
+			timer.Stop()
+		}
 		c.do(fl, fn)
 	}(delay, fl, fn)
 }
