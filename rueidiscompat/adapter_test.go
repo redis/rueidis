@@ -40,10 +40,10 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.uber.org/mock/gomock"
 
 	"github.com/redis/rueidis"
 	"github.com/redis/rueidis/mock"
-	"go.uber.org/mock/gomock"
 )
 
 type TimeValue struct {
