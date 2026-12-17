@@ -1583,6 +1583,67 @@ func TestZSliceSingleCmdFrom(t *testing.T) {
 	})
 }
 
+func TestStringCmdFromVerbatimString(t *testing.T) {
+	t.Parallel()
+
+	t.Run("txt", func(t *testing.T) {
+		cmd := newStringCmd(mock.Result(mock.RedisVerbatimString("txt", "# Server\r\nredis_version:8.2.1\r\n")))
+		if err := cmd.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := cmd.Val(), "# Server\r\nredis_version:8.2.1\r\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("other format", func(t *testing.T) {
+		cmd := newStringCmd(mock.Result(mock.RedisVerbatimString("mkd", "# Title")))
+		if got, want := cmd.Val(), "# Title"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		cmd := newStringCmd(mock.Result(mock.RedisVerbatimString("txt", "")))
+		if got, want := cmd.Val(), ""; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("blob string", func(t *testing.T) {
+		cmd := newStringCmd(mock.Result(mock.RedisBlobString("txt:hello")))
+		if got, want := cmd.Val(), "txt:hello"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}
+
+func TestCmdFromVerbatimString(t *testing.T) {
+	t.Parallel()
+
+	t.Run("txt", func(t *testing.T) {
+		cmd := newCmd(mock.Result(mock.RedisVerbatimString("txt", "# Server\r\nredis_version:8.2.1\r\n")))
+		got, err := cmd.Text()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := "# Server\r\nredis_version:8.2.1\r\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("nested", func(t *testing.T) {
+		cmd := newCmd(mock.Result(mock.RedisArray(
+			mock.RedisVerbatimString("txt", "a"),
+			mock.RedisBlobString("txt:b"),
+			mock.RedisMap(map[string]rueidis.RedisMessage{"k": mock.RedisVerbatimString("mkd", "c")}),
+		)))
+		if got, want := cmd.Val(), []any{"a", "txt:b", map[string]any{"k": "c"}}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+}
+
 func TestTopKInfoCmdFrom(t *testing.T) {
 	t.Parallel()
 

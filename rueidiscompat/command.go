@@ -103,8 +103,37 @@ func (cmd *Cmd) from(res rueidis.RedisResult) {
 		cmd.err = err
 		return
 	}
+	if msg, err := res.ToMessage(); err == nil {
+		val = dropVerbatimFormats(&msg, val)
+	}
 	cmd.SetVal(val)
 	cmd.setIsCacheHit(res.IsCacheHit())
+}
+
+// dropVerbatimFormats drops the format of every RESP3 verbatim string in val, the result of
+// msg.ToAny(), like the "txt:" of INFO, as go-redis does.
+func dropVerbatimFormats(msg *rueidis.RedisMessage, val any) any {
+	switch v := val.(type) {
+	case string:
+		if msg.IsVerbatimString() && len(v) >= 4 {
+			return v[4:]
+		}
+	case []any:
+		if values, err := msg.ToArray(); err == nil && len(values) == len(v) {
+			for i := range v {
+				v[i] = dropVerbatimFormats(&values[i], v[i])
+			}
+		}
+	case map[string]any:
+		if values, err := msg.ToMap(); err == nil {
+			for k, m := range values {
+				if e, ok := v[k]; ok {
+					v[k] = dropVerbatimFormats(&m, e)
+				}
+			}
+		}
+	}
+	return val
 }
 
 func newCmd(res rueidis.RedisResult) *Cmd {
@@ -378,6 +407,9 @@ func (cmd *StringCmd) from(res rueidis.RedisResult) {
 			val = strconv.FormatInt(v, 10)
 			err = nil
 		}
+	} else if msg, _ := res.ToMessage(); msg.IsVerbatimString() && len(val) >= 4 {
+		// drop the format of a RESP3 verbatim string, like the "txt:" of INFO, as go-redis does
+		val = val[4:]
 	}
 	cmd.SetErr(err)
 	cmd.SetVal(val)
