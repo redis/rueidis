@@ -1161,7 +1161,7 @@ func (c *clusterClient) doresultfn(
 				retries.Redirects++
 			}
 			if unknown {
-				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: cm.Slot()})
+				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: cm.Slot(), replica: c.toReplica(cm)})
 			}
 			if mode == RedirectRetry && retryDelay >= 0 {
 				retries.RetryDelay = max(retries.RetryDelay, retryDelay)
@@ -1737,7 +1737,7 @@ func (c *clusterClient) resultcachefn(
 				retries.Redirects++
 			}
 			if unknown {
-				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: cm.Cmd.Slot()})
+				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: cm.Cmd.Slot(), replica: c.toReplica(Completed(cm.Cmd))})
 			}
 			if mode == RedirectRetry && retryDelay >= 0 {
 				retries.RetryDelay = max(retries.RetryDelay, retryDelay)
@@ -1933,7 +1933,7 @@ retry:
 		// retries are disabled. With ReplicaOnly the slot map holds replicas; the refresh scheduled by
 		// shouldRefreshRetry updates them.
 		if mode == RedirectMove && isUnknownEndpoint(addr) {
-			if refreshErr := c.waitForOwners(ctx, unknownMoved{prev: cc, slot: subscribe.Slot()}); refreshErr != nil {
+			if refreshErr := c.waitForOwners(ctx, unknownMoved{prev: cc, slot: subscribe.Slot(), replica: c.toReplica(subscribe)}); refreshErr != nil {
 				if refreshErr != ErrNoSlot {
 					err = refreshErr
 				}
@@ -2069,10 +2069,11 @@ func (c *clusterClient) redirectTarget(ctx context.Context, addr string, prev co
 	return c.pick(ctx, slot, false)
 }
 
-// unknownMoved records the slot and the node that returned MOVED ?.
+// unknownMoved records the slot and the node that returned MOVED ?, and whether the retry reads from replicas.
 type unknownMoved struct {
-	prev conn
-	slot uint16
+	prev    conn
+	slot    uint16
+	replica bool
 }
 
 // waitForOwners shares each refresh across all MOVED ? replies in a batch, and waits
@@ -2107,8 +2108,18 @@ func (c *clusterClient) ownedElsewhere(moved []unknownMoved) bool {
 		if int(m.slot) >= len(c.wslots) {
 			continue // Keyless commands have no particular owner.
 		}
-		// ReplicaOnly routes to a replica, which may still be the node that replied.
-		if p := c.wslots[m.slot]; p == nil || (p == m.prev && !c.replicaOnly()) {
+		// The retry must not go back to the node that replied, or it gets MOVED ? again with no pause.
+		if m.replica && c.rslots != nil {
+			nodes := c.rslots[m.slot]
+			if len(nodes) == 0 {
+				return false
+			}
+			for _, n := range nodes {
+				if n.conn == m.prev {
+					return false
+				}
+			}
+		} else if p := c.wslots[m.slot]; p == nil || p == m.prev {
 			return false
 		}
 	}

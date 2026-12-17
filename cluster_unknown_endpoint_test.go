@@ -549,3 +549,73 @@ func TestClusterClientMovedUnknownEndpointPreservesOtherReplies(t *testing.T) {
 		})
 	}
 }
+
+// A replica that answers MOVED ? while the topology still lists it for the slot must not be retried without a pause.
+func TestClusterClientMovedUnknownEndpointReplicaRead(t *testing.T) {
+	for _, name := range []string{"DoMulti", "DoMultiCache", "ReplicaOnly Do", "ReplicaOnly DoMulti"} {
+		t.Run(name, func(t *testing.T) {
+			opt := &ClientOption{InitAddress: []string{"127.0.0.1:0"}}
+			if strings.HasPrefix(name, "ReplicaOnly") {
+				opt.ReplicaOnly = true
+			} else {
+				opt.SendToReplicas = func(cmd Completed) bool { return cmd.IsReadOnly() }
+			}
+			var refreshes atomic.Int64
+			c, err := newClusterClient(opt, func(dst string, opt *ClientOption) conn {
+				reply := func(cmd Completed) RedisResult {
+					if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+						if dst != "127.0.0.1:0" {
+							return NewResult(slicemsg('*', nil), nil)
+						}
+						refreshes.Add(1)
+						return slotsResp
+					}
+					if dst == "127.0.1.1:1" {
+						return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+					}
+					return NewResult(strmsg('+', "OK"), nil)
+				}
+				return &mockConn{
+					DoFn: reply,
+					DoMultiFn: func(multi ...Completed) *redisresults {
+						results := make([]RedisResult, len(multi))
+						for i, cmd := range multi {
+							results[i] = reply(cmd)
+						}
+						return &redisresults{s: results}
+					},
+					DoMultiCacheFn: func(multi ...CacheableTTL) *redisresults {
+						results := make([]RedisResult, len(multi))
+						for i, cmd := range multi {
+							results[i] = reply(Completed(cmd.Cmd))
+						}
+						return &redisresults{s: results}
+					},
+				}
+			}, newRetryer(defaultRetryDelayFn))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			before := refreshes.Load()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*noSlotRetryInterval)
+			defer cancel()
+			var result RedisResult
+			switch name {
+			case "DoMultiCache":
+				result = c.DoMultiCache(ctx, CT(c.B().Get().Key("a").Cache(), time.Second))[0]
+			case "ReplicaOnly Do":
+				result = c.Do(ctx, c.B().Get().Key("a").Build())
+			default:
+				result = c.DoMulti(ctx, c.B().Get().Key("a").Build())[0]
+			}
+			if !errors.Is(result.Error(), context.DeadlineExceeded) {
+				t.Fatalf("got %v, want the context error", result.Error())
+			}
+			// One refresh per pause, plus the first one.
+			if n := refreshes.Load() - before; n > 7 {
+				t.Fatalf("got %d refreshes in %v, want one per %v pause", n, 5*noSlotRetryInterval, noSlotRetryInterval)
+			}
+		})
+	}
+}
