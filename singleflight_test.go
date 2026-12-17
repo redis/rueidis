@@ -336,3 +336,51 @@ func TestSingleFlightDelayDoHonorsDelay(t *testing.T) {
 		t.Fatalf("DelayDo never ran")
 	}
 }
+
+func TestSingleFlightDoNowJoinsWokenRun(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	// A fast delayed callback can finish as soon as it is woken. Every caller must
+	// still join that exact run instead of starting another callback in the gap.
+	want := errors.New("delayed result")
+	for range 2000 {
+		sg := call{}
+		var calls atomic.Int64
+		sg.DelayDo(time.Hour, func() error { calls.Add(1); return want })
+		if err := sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }); err != want {
+			t.Fatalf("did not join delayed result: %v", err)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("executed %d callbacks, want 1", n)
+		}
+	}
+}
+
+func TestSingleFlightDoNowCancellationIsIndependent(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	sg := call{}
+	started, release := make(chan struct{}), make(chan struct{})
+	want := errors.New("shared result")
+	sg.DelayDo(time.Hour, func() error { close(started); <-release; return want })
+	done := make(chan error, 1)
+	go func() { done <- sg.DoNow(context.Background(), func() error { return nil }) }()
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting := make(chan error, 1)
+	go func() { waiting <- sg.DoNow(ctx, func() error { t.Error("ran another callback"); return nil }) }()
+	deadline := time.Now().Add(time.Second)
+	for sg.suppressing() < 3 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	cancel()
+	if err := <-waiting; err != context.Canceled {
+		t.Fatalf("got %v, want cancellation", err)
+	}
+	close(release)
+	if err := <-done; err != want {
+		t.Fatalf("cancellation changed shared result: %v", err)
+	}
+	var runs int
+	if err := sg.DoNow(context.Background(), func() error { runs++; return nil }); err != nil || runs != 1 {
+		t.Fatalf("new run: %v, calls %d", err, runs)
+	}
+}
