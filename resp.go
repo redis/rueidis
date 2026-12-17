@@ -354,7 +354,11 @@ next:
 		}
 		switch m.typ {
 		case typeSimpleString, typeFloat, typeBigNumber:
-			n, err := w.Write([]byte(m.string()))
+			s := m.string()
+			n, err := io.WriteString(w, s)
+			if n < len(s) && err == nil {
+				err = io.ErrShortWrite
+			}
 			return int64(n), err, true
 		case typeNull:
 			return 0, Nil, true
@@ -362,7 +366,11 @@ next:
 			mm := m
 			return 0, (*RedisError)(&mm), true
 		case typeInteger, typeBool:
-			n, err := w.Write([]byte(strconv.FormatInt(m.intlen, 10)))
+			s := strconv.FormatInt(m.intlen, 10)
+			n, err := io.WriteString(w, s)
+			if n < len(s) && err == nil {
+				err = io.ErrShortWrite
+			}
 			return int64(n), err, true
 		case typePush:
 			goto next
