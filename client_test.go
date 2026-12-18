@@ -1451,6 +1451,52 @@ func TestSingleClientLoadingRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("Dedicated DoMulti Retry on Loading keeps the batch intact", func(t *testing.T) {
+		client, m := setup()
+		attempts := 0
+		var batches [][]string
+		m.DoMultiFn = func(multi ...Completed) *redisresults {
+			attempts++
+			batch := make([]string, len(multi))
+			for i, cmd := range multi {
+				batch[i] = strings.Join(cmd.Commands(), " ")
+			}
+			batches = append(batches, batch)
+			if attempts == 1 {
+				return &redisresults{s: []RedisResult{
+					NewResult(strmsg('+', "OK"), nil),
+					NewResult(strmsg('-', "LOADING Valkey is loading the dataset in memory"), nil),
+				}}
+			}
+			return &redisresults{s: []RedisResult{
+				NewResult(strmsg('+', "OK1"), nil),
+				NewResult(strmsg('+', "OK2"), nil),
+			}}
+		}
+		m.AcquireFn = func() wire { return &mockWire{DoMultiFn: m.DoMultiFn} }
+
+		err := client.Dedicated(func(c DedicatedClient) error {
+			resps := c.DoMulti(context.Background(), c.B().Get().Key("a").Build(), c.B().Get().Key("b").Build())
+			if len(resps) != 2 {
+				t.Fatalf("unexpected response length %v", len(resps))
+			}
+			if v, err := resps[0].ToString(); err != nil || v != "OK1" {
+				t.Fatalf("unexpected response %v %v", v, err)
+			}
+			if v, err := resps[1].ToString(); err != nil || v != "OK2" {
+				t.Fatalf("unexpected response %v %v", v, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		want := [][]string{{"GET a", "GET b"}, {"GET a", "GET b"}}
+		if !reflect.DeepEqual(batches, want) {
+			t.Fatalf("unexpected batches %v, expected %v", batches, want)
+		}
+	})
+
 	t.Run("Dedicated Do Retry on Loading", func(t *testing.T) {
 		client, m := setup()
 		attempts := 0

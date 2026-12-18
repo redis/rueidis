@@ -305,16 +305,23 @@ retry:
 		return fillErrs(len(multi), err)
 	}
 	resp = c.wire.DoMulti(ctx, multi...).s
-	for i, cmd := range multi {
-		if retryable && isRetryable(resp[i].Error(), c.wire, ctx) {
-			shouldRetry := c.retryHandler.WaitOrSkipRetry(
-				ctx, attempts, multi[i], resp[i].Error(),
-			)
-			if shouldRetry {
-				attempts++
-				goto retry
+	if retryable {
+		for i, cmd := range multi {
+			if isRetryable(resp[i].Error(), c.wire, ctx) {
+				shouldRetry := c.retryHandler.WaitOrSkipRetry(
+					ctx, attempts, cmd, resp[i].Error(),
+				)
+				if shouldRetry {
+					attempts++
+					goto retry
+				}
 			}
 		}
+	}
+	// Recycle only after the retry decision: a command returned to the pool
+	// before a later reply triggers a retry would be cleared (or reused by
+	// another goroutine) when the batch is resent.
+	for i, cmd := range multi {
 		if resp[i].NonRedisError() == nil {
 			cmds.PutCompleted(cmd)
 		}
