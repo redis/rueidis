@@ -97,21 +97,20 @@ retry:
 		var ml []Completed
 	recover:
 		ml = ml[:0]
-		var txIdx int // check transaction block, if zero, then not in transaction
+		txIdx := -1 // -1 means no open transaction.
 		for i, resp := range resps {
 			if resp.NonRedisError() == errConnExpired {
-				if txIdx > 0 {
+				if txIdx >= 0 {
 					ml = multi[txIdx:]
 				} else {
 					ml = multi[i:]
 				}
 				break
 			}
-			// if no error, then check if transaction block
-			if isMulti(multi[i]) {
+			if isMulti(multi[i]) && resp.Error() == nil {
 				txIdx = i
-			} else if isExec(multi[i]) {
-				txIdx = 0
+			} else if txIdx >= 0 && endsTransaction(multi[i], resp) {
+				txIdx = -1
 			}
 		}
 		if len(ml) > 0 {
