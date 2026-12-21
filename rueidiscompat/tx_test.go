@@ -27,11 +27,15 @@
 package rueidiscompat
 
 import (
+	"context"
 	"errors"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/redis/rueidis"
+	"github.com/redis/rueidis/mock"
+	"go.uber.org/mock/gomock"
 )
 
 var _ = Describe("RESP3 TxPipeline Commands", func() {
@@ -135,12 +139,13 @@ func testAdapterTxPipeline(resp3 bool) {
 	It("should Watch Abort", func() {
 		k1 := "_k1_"
 		ch := make(chan error)
+		var del *IntCmd
 		go func() {
 			ch <- adapter.Watch(ctx, func(t Tx) error {
 				ch <- nil
 				<-ch
 				_, err := t.TxPipelined(ctx, func(pipe Pipeliner) error {
-					pipe.Del(ctx, k1)
+					del = pipe.Del(ctx, k1)
 					return nil
 				})
 				return err
@@ -150,6 +155,51 @@ func testAdapterTxPipeline(resp3 bool) {
 		Expect(adapter.Set(ctx, k1, k1, 0).Err()).NotTo(HaveOccurred())
 		ch <- nil
 		Expect(<-ch).To(MatchError(TxFailedErr))
+		Expect(del.Err()).To(MatchError(TxFailedErr))
+	})
+
+	It("should set the command errors when EXEC is aborted", func() {
+		k1 := "_k1_"
+		var incr *IntCmd
+		var set *Cmd
+		_, err := adapter.TxPipelined(ctx, func(pipe Pipeliner) error {
+			incr = pipe.Incr(ctx, k1)
+			set = pipe.Do(ctx, "SET", k1)
+			return nil
+		})
+		Expect(err).To(MatchError(ContainSubstring("EXECABORT")))
+		Expect(incr.Err()).To(Equal(err))
+		Expect(set.Err()).To(MatchError(ContainSubstring("wrong number of arguments")))
+		Expect(adapter.Exists(ctx, k1).Val()).To(Equal(int64(0)))
+	})
+
+	It("should not leave keys watched when the callback skips EXEC", func() {
+		addr := "127.0.0.1:6378"
+		if !resp3 {
+			addr = "127.0.0.1:6356"
+		}
+		// A pool of one makes the second Watch reuse the first one's connection.
+		client, err := rueidis.NewClient(rueidis.ClientOption{
+			InitAddress:      []string{addr},
+			DisableCache:     true,
+			BlockingPoolSize: 1,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		defer client.Close()
+		a := NewAdapter(client)
+		k1 := "_k1_"
+		k2 := "_k2_"
+		Expect(a.Watch(ctx, func(t Tx) error { return nil }, k1)).NotTo(HaveOccurred())
+		Expect(a.Set(ctx, k1, k1, 0).Err()).NotTo(HaveOccurred())
+		err = a.Watch(ctx, func(t Tx) error {
+			_, err := t.TxPipelined(ctx, func(pipe Pipeliner) error {
+				pipe.Set(ctx, k2, k2, 0)
+				return nil
+			})
+			return err
+		}, k2)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(a.Get(ctx, k2).Val()).To(Equal(k2))
 	})
 
 	It("should Unwatch and Close", func() {
@@ -186,4 +236,206 @@ func testAdapterTxPipeline(resp3 bool) {
 			pipe.GetToBuffer(ctx, "key", make([]byte, 10))
 		}).To(Panic())
 	})
+
+	It("returns no error when there are no commands", func() {
+		err := adapter.Watch(ctx, func(tx Tx) error {
+			_, err := tx.TxPipelined(ctx, func(Pipeliner) error { return nil })
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		v, err := adapter.Ping(ctx).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("PONG"))
+	})
+
+	It("should exec bulks", func() {
+		const N = 20000
+
+		err := adapter.Watch(ctx, func(tx Tx) error {
+			cmds, err := tx.TxPipelined(ctx, func(pipe Pipeliner) error {
+				for i := 0; i < N; i++ {
+					pipe.Incr(ctx, "key")
+				}
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(cmds)).To(Equal(N))
+			for _, cmd := range cmds {
+				Expect(cmd.Err()).NotTo(HaveOccurred())
+			}
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		num, err := adapter.Get(ctx, "key").Int64()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(num).To(Equal(int64(N)))
+	})
+}
+
+func TestWatchUnwatchesAfterCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(ctx context.Context, cancel context.CancelFunc, t Tx) error
+		err  error
+	}{
+		{
+			name: "callback returns nil",
+			fn:   func(context.Context, context.CancelFunc, Tx) error { return nil },
+		},
+		{
+			name: "callback returns an error",
+			fn:   func(context.Context, context.CancelFunc, Tx) error { return errors.New("boom") },
+			err:  errors.New("boom"),
+		},
+		{
+			name: "callback cancels the context",
+			fn: func(_ context.Context, cancel context.CancelFunc, _ Tx) error {
+				cancel()
+				return nil
+			},
+		},
+		{
+			name: "callback closes the Tx",
+			fn: func(ctx context.Context, _ context.CancelFunc, tx Tx) error {
+				return tx.Close(ctx)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mock.NewClient(ctrl)
+			dc := mock.NewDedicatedClient(ctrl)
+			released := false
+			client.EXPECT().Dedicate().Return(dc, func() { released = true })
+			gomock.InOrder(
+				dc.EXPECT().Do(gomock.Any(), mock.Match("WATCH", "k")).Return(mock.Result(mock.RedisString("OK"))),
+				dc.EXPECT().Do(gomock.Any(), mock.Match("UNWATCH")).DoAndReturn(func(ctx context.Context, _ rueidis.Completed) rueidis.RedisResult {
+					if released {
+						t.Error("UNWATCH sent after the dedicated client was released")
+					}
+					if err := ctx.Err(); err != nil {
+						t.Errorf("UNWATCH sent with a done context: %v", err)
+					}
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("UNWATCH sent without a deadline")
+					}
+					return mock.Result(mock.RedisString("OK"))
+				}),
+			)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			err := NewAdapter(client).Watch(ctx, func(tx Tx) error { return tc.fn(ctx, cancel, tx) }, "k")
+			if (err == nil) != (tc.err == nil) || (err != nil && err.Error() != tc.err.Error()) {
+				t.Fatalf("Watch() = %v, want %v", err, tc.err)
+			}
+			if !released {
+				t.Error("dedicated client was not released")
+			}
+		})
+	}
+}
+
+func TestWatchFailureSkipsUnwatch(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := mock.NewClient(ctrl)
+	dc := mock.NewDedicatedClient(ctrl)
+	client.EXPECT().Dedicate().Return(dc, func() {})
+	dc.EXPECT().Do(gomock.Any(), mock.Match("WATCH", "k")).Return(mock.ErrorResult(errors.New("conn")))
+	called := false
+	err := NewAdapter(client).Watch(context.Background(), func(Tx) error { called = true; return nil }, "k")
+	if err == nil || err.Error() != "conn" {
+		t.Fatalf("Watch() = %v, want conn", err)
+	}
+	if called {
+		t.Fatal("callback ran after WATCH failed")
+	}
+}
+
+func TestWatchClosesConnectionWhenUnwatchFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  rueidis.RedisResult
+	}{
+		{name: "server error", res: mock.Result(mock.RedisError("NOPERM"))},
+		{name: "connection error", res: mock.ErrorResult(errors.New("conn"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mock.NewClient(ctrl)
+			dc := mock.NewDedicatedClient(ctrl)
+			released := false
+			client.EXPECT().Dedicate().Return(dc, func() { released = true })
+			gomock.InOrder(
+				dc.EXPECT().Do(gomock.Any(), mock.Match("WATCH", "k")).Return(mock.Result(mock.RedisString("OK"))),
+				dc.EXPECT().Do(gomock.Any(), mock.Match("UNWATCH")).Return(tc.res),
+				dc.EXPECT().Close().Do(func() {
+					if released {
+						t.Error("dedicated client was released before it was closed")
+					}
+				}),
+			)
+			err := NewAdapter(client).Watch(context.Background(), func(Tx) error { return errors.New("boom") }, "k")
+			if err == nil || err.Error() != "boom" {
+				t.Fatalf("Watch() = %v, want boom", err)
+			}
+			if !released {
+				t.Error("dedicated client was not released")
+			}
+		})
+	}
+}
+
+func TestTxPipelineExecFailure(t *testing.T) {
+	queued := mock.Result(mock.RedisString("QUEUED"))
+	for _, tc := range []struct {
+		name  string
+		queue rueidis.RedisResult // the reply to queuing the second command
+		exec  rueidis.RedisResult
+		err   error
+	}{
+		{
+			name:  "WATCH conflict",
+			queue: queued,
+			exec:  mock.Result(mock.RedisNil()),
+			err:   TxFailedErr,
+		},
+		{
+			name:  "EXECABORT",
+			queue: mock.Result(mock.RedisError("ERR wrong number of arguments for 'set' command")),
+			exec:  mock.Result(mock.RedisError("EXECABORT Transaction discarded because of previous errors.")),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := mock.NewClient(ctrl)
+			client.EXPECT().DoMulti(gomock.Any(), gomock.Any()).Return([]rueidis.RedisResult{
+				mock.Result(mock.RedisString("OK")), queued, tc.queue, tc.exec,
+			})
+
+			pipe := newTxPipeline(client)
+			incr := pipe.Incr(context.Background(), "k")
+			set := pipe.Do(context.Background(), "SET", "k")
+			_, err := pipe.Exec(context.Background())
+
+			want := tc.err
+			if want == nil {
+				want = tc.exec.Error()
+			}
+			if err == nil || err.Error() != want.Error() {
+				t.Fatalf("Exec error: got %v, want %v", err, want)
+			}
+			if incr.Err() == nil || incr.Err().Error() != want.Error() {
+				t.Fatalf("INCR error: got %v, want %v", incr.Err(), want)
+			}
+			wantSet := want
+			if qerr := tc.queue.Error(); qerr != nil {
+				wantSet = qerr
+			}
+			if set.Err() == nil || set.Err().Error() != wantSet.Error() {
+				t.Fatalf("SET error: got %v, want %v", set.Err(), wantSet)
+			}
+		})
+	}
 }

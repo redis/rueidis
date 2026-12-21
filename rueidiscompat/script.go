@@ -31,7 +31,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"io"
-	"strings"
 )
 
 type Scripter interface {
@@ -92,12 +91,8 @@ func (s *Script) EvalShaRO(ctx context.Context, c Scripter, keys []string, args 
 // it is retried using EVAL.
 func (s *Script) Run(ctx context.Context, c Scripter, keys []string, args ...interface{}) *Cmd {
 	r := s.EvalSha(ctx, c, keys, args...)
-	if err := r.Err(); err != nil {
-		msg := err.Error()
-		msg = strings.TrimPrefix(msg, "ERR ")
-		if strings.HasPrefix(msg, "NOSCRIPT") {
-			return s.Eval(ctx, c, keys, args...)
-		}
+	if isNoScriptErr(r.Err()) {
+		return s.Eval(ctx, c, keys, args...)
 	}
 	return r
 }
@@ -106,12 +101,8 @@ func (s *Script) Run(ctx context.Context, c Scripter, keys []string, args ...int
 // it is retried using EVAL_RO.
 func (s *Script) RunRO(ctx context.Context, c Scripter, keys []string, args ...interface{}) *Cmd {
 	r := s.EvalShaRO(ctx, c, keys, args...)
-	if err := r.Err(); err != nil {
-		msg := err.Error()
-		msg = strings.TrimPrefix(msg, "ERR ")
-		if strings.HasPrefix(msg, "NOSCRIPT") {
-			return s.EvalRO(ctx, c, keys, args...)
-		}
+	if isNoScriptErr(r.Err()) {
+		return s.EvalRO(ctx, c, keys, args...)
 	}
 	return r
 }

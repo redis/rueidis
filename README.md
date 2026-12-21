@@ -18,6 +18,7 @@ A fast Golang Redis client that does auto pipelining and supports server-assiste
 - [Helpers for writing tests with rueidis mock](./mock)
 - [OpenTelemetry integration](./rueidisotel)
 - [Hooks and other integrations](./rueidishook)
+- [Google Cloud Memorystore integration with native IAM authentication](./rueidisgcp)
 - [Go-redis like API adapter](./rueidiscompat) by [@418Coffee](https://github.com/418Coffee)
 - [Go-redis redis_rate parity adapter](./rueidiscompatrate)
 - Pub/Sub, Sharded Pub/Sub, Streams
@@ -89,15 +90,36 @@ func BenchmarkPipelining(b *testing.B, client rueidis.Client) {
 }
 ```
 
-### Benchmark Comparison with go-redis v9
+### Benchmark Comparison with go-redis and GLIDE
 
-Compared to go-redis, Rueidis has higher throughput across 1, 8, and 64 parallelism settings.
+rueidis had the highest throughput of the three clients in every case below. With 640 goroutines on a single server, it handled about 15 times the commands of go-redis, and 2.3 times go-redis with its experimental auto-pipelining. At a fixed, moderate request rate, its p99 latency was about the same as go-redis's, or lower.
 
-It is even able to achieve **~14x** throughput over go-redis in a local benchmark of MacBook Pro 16" M1 Pro 2021. (see `parallelism(64)-key(16)-value(64)-10`)
+**Throughput:** SET with 64-byte values on 1,024 keys, in commands per second, measured with [rueidis-benchmark](https://github.com/rueian/rueidis-benchmark), the harness behind this section's original chart, updated to today's clients.
 
-![client_test_set](https://github.com/rueian/rueidis-benchmark/blob/master/client_test_set_10.png)
+| Goroutines | rueidis | go-redis | go-redis auto-pipelining | GLIDE |
+| :--- | ---: | ---: | ---: | ---: |
+| Single server, 10 | 74k | 54k | 59k | 36k |
+| Single server, 80 | 300k | 55k | 175k | 38k |
+| Single server, 640 | 853k | 55k | 370k | 37k |
+| 3-node cluster, 40 | 266k | 148k | 111k | 34k |
+| 3-node cluster, 160 | 851k | 157k | 241k | 43k |
+| 3-node cluster, 960 | 1,896k | 158k | 461k | 43k |
 
-Benchmark source code: https://github.com/rueian/rueidis-benchmark
+![Throughput of rueidis, go-redis, go-redis with auto-pipelining and GLIDE: SET with 64-byte values on 1,024 keys](https://raw.githubusercontent.com/mnalawade-10/valkey-go-gcp/f41f7192f6839dd1d8bce2e41156afc6a187dd35/charts/throughput.png)
+
+**p99 latency at a fixed request rate:** single server, 80% GET and 20% SET with 100-byte values.
+
+| Requests per second | rueidis | go-redis | go-redis auto-pipelining | GLIDE |
+| :--- | ---: | ---: | ---: | ---: |
+| 2,000 | 0.38 ms | 0.37 ms | 2.64 ms | 0.52 ms |
+| 10,000 | 0.35 ms | 0.47 ms | 2.59 ms | 0.40 ms |
+| 20,000 | 0.22 ms | 0.28 ms | 2.79 ms | 0.56 ms |
+
+![p99 latency of rueidis, go-redis, go-redis with auto-pipelining and GLIDE at 2,000, 10,000 and 20,000 requests per second](https://raw.githubusercontent.com/mnalawade-10/valkey-go-gcp/f41f7192f6839dd1d8bce2e41156afc6a187dd35/charts/latency.png)
+
+How it was measured: on Nov 23, 2026, on a 24-vCPU VM (AMD EPYC 7B12) with Valkey 9.0.8 in Docker (host networking), the server and the benchmark pinned to separate CPU cores, Go 1.27.3, medians of 10 runs. Clients: rueidis v1.0.80, go-redis v9.23.0 (out of the box, and separately with auto-pipelining) and GLIDE for Go v2.6.1. They use their default settings, except that in the throughput test GLIDE's request timeout is 5 seconds, so slow replies don't count as errors. Absolute numbers depend on the machine: go-redis without auto-pipelining sends one command per round trip on each connection, so here it stays near the server's limit of about 52,000 such commands per second.
+
+Benchmark source code and raw results: https://github.com/mnalawade-10/valkey-go-gcp/tree/go-client-benchmark
 
 A benchmark result performed on two GCP n2-highcpu-2 machines also shows that rueidis can achieve higher throughput with lower latencies: https://github.com/redis/rueidis/pull/93
 
@@ -171,11 +193,41 @@ Cached responses, including Redis Nils, will be invalidated either when being no
 
 ### Benchmark
 
-Server-assisted client-side caching can dramatically boost latencies and throughput just like **having a redis replica right inside your application**. For example:
+Server-assisted client-side caching can dramatically boost latencies and throughput just like **having a redis replica right inside your application**.
 
-![client_test_get](https://github.com/rueian/rueidis-benchmark/blob/master/client_test_get_10.png)
+**Reads through each client's cache:** 100 hot keys on a single server, each updated every 100 ms by a writer, and 8 goroutines reading random keys through each client's cache for 10 seconds, with a 60-second cache TTL. A read is stale if it returns a version older than one whose write was already acknowledged when the read started.
 
-Benchmark source code: https://github.com/rueian/rueidis-benchmark
+| Client | Reads per second | Read p99 | Stale reads | Longest stale read |
+| :--- | ---: | ---: | ---: | ---: |
+| rueidis `DoCache` | 7.2M | 1.6 µs | 0.02% | 1 ms |
+| go-redis client-side cache (experimental) | 4.5M | 3.4 µs | 2.29% | 11 ms |
+| GLIDE cache, server-assisted (opt-in) | 92k | 264 µs | 0.09% | 1 ms |
+| GLIDE cache, time-based (default) | 94k | 224 µs | 99.50% | 10 s, the whole test |
+| rueidis without a cache | 64k | 236 µs | 0% | none |
+
+![Reads per second and stale reads through the client-side caches of rueidis, go-redis and GLIDE](https://raw.githubusercontent.com/mnalawade-10/valkey-go-gcp/f41f7192f6839dd1d8bce2e41156afc6a187dd35/charts/cache_clients.png)
+
+**`DoCache` against `Do` at fixed hit rates:** reads of 100-byte values on a single server, with a set share of them going to 1,000 hot keys and the rest to keys that don't exist. Before each run, the server was emptied with `FLUSHALL` and the keys were loaded again.
+
+| Hits | In flight | `Do`: requests per second | `DoCache`: requests per second | `Do`: p99 | `DoCache`: p99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 50% | 1 | 15k | 15k | 0.14 ms | 0.31 ms |
+| 50% | 10 | 72k | 107k | 0.28 ms | 0.35 ms |
+| 50% | 100 | 329k | 310k | 0.61 ms | 1.22 ms |
+| 90% | 1 | 15k | 68k | 0.14 ms | 0.20 ms |
+| 90% | 10 | 72k | 481k | 0.28 ms | 0.26 ms |
+| 90% | 100 | 333k | 1,201k | 0.60 ms | 1.32 ms |
+| 99% | 1 | 15k | 342k | 0.15 ms | 0.09 ms |
+| 99% | 10 | 71k | 2,163k | 0.29 ms | 0.12 ms |
+| 99% | 100 | 331k | 3,315k | 0.60 ms | 0.45 ms |
+
+![Requests per second of rueidis's DoCache against Do at 50%, 90% and 99% cache hits](https://raw.githubusercontent.com/mnalawade-10/valkey-go-gcp/450569e1885c40205ffa04b41c7f504767f46fda/charts/cache_hit_rates.png)
+
+At 90% and 99% hits, `DoCache` served 3.6 to 30 times the requests of `Do`. At 50% hits, it served about as many with 1 request in flight, 49% more with 10 and 6% fewer with 100, and its p99 was higher. A miss costs more than a plain read: rueidis sends it as `CLIENT CACHING YES`, `MULTI`, `PTTL`, `GET` and `EXEC`, and the server starts tracking the key.
+
+The server tracks up to 1,000,000 keys by default (`tracking-table-max-keys`). Past that, it evicts tracked keys and sends invalidations for them, which makes each miss cost more: without the `FLUSHALL`, the misses filled the table during the first `DoCache` run, and at 50% hits with 100 in flight, `DoCache` served 175k requests per second instead of 310k.
+
+The hit-rate rows were measured on Dec 11, 2026, on the same machine and with the same client versions; the rest was measured in the same run as the benchmark comparison above. go-redis's client-side cache is experimental in v9.23.0. Benchmark source code and raw results: https://github.com/mnalawade-10/valkey-go-gcp/tree/go-client-benchmark
 
 ### Client-Side Caching Helpers
 
@@ -195,6 +247,8 @@ If the OpenTelemetry is enabled by the `rueidisotel.NewClient(option)`, then the
 
 - rueidis_do_cache_miss
 - rueidis_do_cache_hits
+
+In that case, `rueidis_command_duration_seconds` samples from `DoCache`/`DoMultiCache` are tagged with a `db.cache.source` attribute (`local` or `remote`) so you can tell which operations were executed against valkey and which were served from the client-side memory.
 
 ### MGET/JSON.MGET Client-Side Caching Helpers
 
@@ -246,7 +300,6 @@ Please refer to the full example at [rueidisaside](https://github.com/redis/ruei
 
 ### Disable Client-Side Caching
 
-Some Redis providers don't support client-side caching, ex. Google Cloud Memorystore.
 You can disable client-side caching by setting `ClientOption.DisableCache` to `true`.
 This will also fall back `client.DoCache()` and `client.DoMultiCache()` to `client.Do()` and `client.DoMulti()`.
 
@@ -506,7 +559,7 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
     ClusterOption: valkey.ClusterOption{
         // Set this to periodically refresh the cluster topology.
         // Without it, newly added or removed replicas won't be picked up,
-        // because the topology is only refreshed on MOVED/ASK errors or connection closures.
+        // because the topology is otherwise only refreshed after MOVED replies, errors or closed connections.
         ShardsRefreshInterval: 10 * time.Second,
     },
 })
@@ -515,6 +568,16 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
 Note that scaling the number of replicas on an existing shard (e.g. via ElastiCache modify-replication-group)
 neither moves slots nor closes existing connections, so without `ShardsRefreshInterval`
 the client never discovers the new replicas and continues reading the old shard.
+
+Requests for a slot whose shard has an online replica but no online primary wait for a primary
+until the request context is done or the client closes. `DisableRetry` returns `ErrNoSlot` instead.
+
+When the client follows a `MOVED` redirect from the node that the slot is routed to, it also routes the slot to the
+node that the redirect names until the next topology refresh, so that the following commands for the slot go there
+directly. With `ReplicaOnly`, where the slot map holds replicas, a `MOVED` reply that names a node the client is
+already connected to leaves the route to the refresh. A refresh that is periodic or scheduled after a `MOVED` reply, an
+error or a closed connection starts after a random delay that spreads the refreshes of many clients: up to 1s, growing
+to 30s in clusters of 1000 nodes, or up to `ShardsRefreshInterval` when that is set and shorter.
 
 ```golang
 // Connect to sentinels
@@ -592,8 +655,24 @@ client, err := rueidis.NewClient(rueidis.ClientOption{
 })
 ```
 
+On Google Cloud, the `WithZoneAwareReads` option of [rueidisgcp](./rueidisgcp) detects the zone of the caller and sets these options for you.
+
 For deployments that only provide the availability zone via the INFO command (e.g. AWS ElastiCache for Valkey 7.2+), set the `AZFromInfo`
  option as well as `EnableReplicaAZInfo`.
+
+### Google Cloud Memorystore Integration for rueidis
+
+The [rueidisgcp](./rueidisgcp) sub-module connects to [Google Cloud Memorystore for Valkey](https://cloud.google.com/memorystore/docs/valkey/product-overview) with native IAM authentication: OAuth2 access tokens from Application Default Credentials, GKE Workload Identity or a service account key, rotated on live connections. Its Google Cloud dependencies stay inside the sub-module, so `rueidis` itself gains none.
+
+`rueidisgcp.NewClient` takes the same `rueidis.ClientOption` as `rueidis.NewClient`:
+
+```golang
+client, err := rueidisgcp.NewClient(ctx, rueidis.ClientOption{
+    InitAddress: []string{"10.0.0.15:6379"}, // discovery endpoint
+}, rueidisgcp.WithDefaultIAM())
+```
+
+See the [rueidisgcp README](./rueidisgcp/README.md) for custom IAM options, the defaults it fills in and the required IAM role.
 
 ## Arbitrary Command
 

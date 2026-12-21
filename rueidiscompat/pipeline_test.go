@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -155,6 +156,103 @@ func testAdapterPipeline(resp3 bool) {
 			Expect(err).To(Equal(cmder.Err()))
 		})
 	}
+
+	It("supports block style", func() {
+		var get *StringCmd
+		cmds, err := adapter.Pipelined(ctx, func(pipe Pipeliner) error {
+			get = pipe.Get(ctx, "foo")
+			return nil
+		})
+		Expect(err).To(Equal(Nil))
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0]).To(Equal(get))
+		Expect(get.Err()).To(Equal(Nil))
+		Expect(get.Val()).To(Equal(""))
+	})
+
+	It("pipeline: basic exec", func() {
+		p := adapter.Pipeline()
+		p.Get(ctx, "key")
+		p.Set(ctx, "key", "value", 0)
+		p.Get(ctx, "key")
+		cmds, err := p.Exec(ctx)
+		Expect(err).To(Equal(Nil))
+		Expect(cmds).To(HaveLen(3))
+		Expect(cmds[0].Err()).To(Equal(Nil))
+		Expect(cmds[1].(*StatusCmd).Val()).To(Equal("OK"))
+		Expect(cmds[1].Err()).NotTo(HaveOccurred())
+		Expect(cmds[2].(*StringCmd).Val()).To(Equal("value"))
+		Expect(cmds[2].Err()).NotTo(HaveOccurred())
+	})
+
+	var pipe Pipeliner
+
+	assertPipeline := func() {
+		It("discards queued commands", func() {
+			pipe.Get(ctx, "key")
+			pipe.Discard()
+			cmds, err := pipe.Exec(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cmds).To(BeNil())
+		})
+
+		It("handles val/err", func() {
+			err := adapter.Set(ctx, "key", "value", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			get := pipe.Get(ctx, "key")
+			cmds, err := pipe.Exec(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cmds).To(HaveLen(1))
+
+			val, err := get.Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("value"))
+		})
+
+		It("supports custom command", func() {
+			pipe.Do(ctx, "ping")
+			cmds, err := pipe.Exec(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cmds).To(HaveLen(1))
+		})
+
+		It("handles large pipelines", Label("NonRedisEnterprise"), func() {
+			for callCount := 1; callCount < 16; callCount++ {
+				for i := 1; i <= callCount; i++ {
+					pipe.SetNX(ctx, strconv.Itoa(i)+"_key", strconv.Itoa(i)+"_value", 0)
+				}
+
+				cmds, err := pipe.Exec(ctx)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cmds).To(HaveLen(callCount))
+				for _, cmd := range cmds {
+					Expect(cmd).To(BeAssignableToTypeOf(&BoolCmd{}))
+				}
+			}
+		})
+
+		It("should Exec, not Do", func() {
+			err := pipe.Do(ctx).Err()
+			Expect(err).To(Equal(errors.New("redis: please enter the command to be executed")))
+		})
+	}
+
+	Describe("Pipeline", func() {
+		BeforeEach(func() {
+			pipe = adapter.Pipeline()
+		})
+
+		assertPipeline()
+	})
+
+	Describe("TxPipeline", func() {
+		BeforeEach(func() {
+			pipe = adapter.TxPipeline()
+		})
+
+		assertPipeline()
+	})
 }
 
 func TestPipeliner(t *testing.T) {
@@ -355,6 +453,10 @@ func TestPipeliner(t *testing.T) {
 		p.XGroupDelConsumer(ctx, "1", "2", "3")
 		p.XReadGroup(ctx, XReadGroupArgs{Group: "group", Consumer: "consumer", Streams: []string{"stream", ">"}})
 		p.XAck(ctx, "1", "2", "3", "4")
+		retryCount := uint64(5)
+		p.XNack(ctx, XNackArgs{Stream: "1", Group: "2", Mode: XNackModeSilent, IDs: []string{"3", "4"}})
+		p.XNack(ctx, XNackArgs{Stream: "1", Group: "2", Mode: XNackModeFail, IDs: []string{"3"}, RetryCount: &retryCount})
+		p.XNack(ctx, XNackArgs{Stream: "1", Group: "2", Mode: XNackModeFatal, IDs: []string{"3"}, RetryCount: &retryCount, Force: true})
 		p.XPending(ctx, "1", "2")
 		p.XPendingExt(ctx, XPendingExtArgs{Stream: "stream", Group: "group", Start: "-", End: "+", Count: 10, Consumer: "consumer"})
 		p.XClaim(ctx, XClaimArgs{Stream: "stream", Group: "group", Consumer: "consumer", Messages: []string{"1-0", "2-0", "3-0"}})
@@ -452,6 +554,8 @@ func TestPipeliner(t *testing.T) {
 		p.ShutdownSave(ctx)
 		p.ShutdownNoSave(ctx)
 		p.Time(ctx)
+		p.Wait(ctx, 1, time.Second)
+		p.WaitAOF(ctx, 0, 1, time.Second)
 		p.DebugObject(ctx, "1")
 		p.ReadOnly(ctx)
 		p.ReadWrite(ctx)
@@ -669,8 +773,20 @@ func TestPipeliner(t *testing.T) {
 			Conf: map[string]any{"k": "v"},
 			Args: []any{"1", "2"},
 		})
+		p.SetIFEQ(ctx, "1", 2, 3, time.Second)
+		p.SetIFEQGet(ctx, "1", 2, 3, time.Second)
+		p.SetArgs(ctx, "1", 2, SetArgs{Mode: "IFEQ", MatchValue: 3})
+		p.XAutoClaimWithDeleted(ctx, XAutoClaimArgs{Stream: "stream", Group: "group", Consumer: "consumer", Start: "-", Count: 2})
+		p.DelExArgs(ctx, "1", DelExArgs{Mode: "IFEQ", MatchValue: "v"})
+		p.IncrEXInt(ctx, "1", IncrEXIntArgs{By: 2, HasBy: true, UBound: 10, HasUBound: true, Saturate: true, Expiration: &ExpirationOption{Mode: EX, Value: 60}, ENX: true})
+		p.IncrEXFloat(ctx, "1", IncrEXFloatArgs{By: 0.5, LBound: 0, HasLBound: true})
+		p.SetIFNE(ctx, "1", 2, 3, time.Second)
+		p.SetIFNEGet(ctx, "1", 2, 3, time.Second)
+		p.SetArgs(ctx, "1", 2, SetArgs{Mode: "IFNE", MatchValue: 3})
+		p.XAckDel(ctx, "stream", "group", "KEEPREF", "1-0", "2-0")
+		p.XDelEx(ctx, "stream", "KEEPREF", "1-0", "2-0")
 
-		if n := len(p.rets); n != 501 {
+		if n := len(p.rets); n != 518 {
 			t.Fatalf("unexpected pipeline calls: %v", n)
 		}
 		for i, cmd := range p.rets {
@@ -678,7 +794,7 @@ func TestPipeliner(t *testing.T) {
 				t.Fatalf("unexpected pipeline placeholder err(%d): %v", i, err)
 			}
 		}
-		if n := len(p.comp.client.(*proxy).cmds); n != 501 {
+		if n := len(p.comp.client.(*proxy).cmds); n != 518 {
 			t.Fatalf("unexpected pipeline commands: %v", n)
 		}
 		var pipeline [][]string
@@ -804,7 +920,7 @@ var golden = `[
     ["EXPIRE","1","1","GT"],
     ["EXPIRE","1","1","LT"],
     ["KEYS","*"],
-    ["MIGRATE","host","0","1","0","1"],
+    ["MIGRATE","host","0","1","0","1000"],
     ["MOVE","1","0"],
     ["OBJECT","REFCOUNT","1"],
     ["OBJECT","ENCODING","1"],
@@ -975,6 +1091,9 @@ var golden = `[
     ["XGROUP","DELCONSUMER","1","2","3"],
     ["XREADGROUP","GROUP","group","consumer","BLOCK","0","STREAMS","stream","\u003e"],
     ["XACK","1","2","3","4"],
+    ["XNACK","1","2","SILENT","IDS","2","3","4"],
+    ["XNACK","1","2","FAIL","IDS","1","3","RETRYCOUNT","5"],
+    ["XNACK","1","2","FATAL","IDS","1","3","RETRYCOUNT","5","FORCE"],
     ["XPENDING","1","2"],
     ["XPENDING","stream","group","-","+","10","consumer"],
     ["XCLAIM","stream","group","consumer","0","1-0","2-0","3-0"],
@@ -1050,7 +1169,7 @@ var golden = `[
     ["CLIENT","KILL","1"],
     ["CLIENT","KILL","1","2"],
     ["CLIENT","LIST"],
-    ["CLIENT","PAUSE","1"],
+    ["CLIENT","PAUSE","1000"],
     ["CLIENT","UNPAUSE"],
     ["CLIENT","ID"],
     ["CLIENT","UNBLOCK","1"],
@@ -1072,6 +1191,8 @@ var golden = `[
     ["SHUTDOWN","SAVE"],
     ["SHUTDOWN","NOSAVE"],
     ["TIME"],
+    ["WAIT","1","1000"],
+    ["WAITAOF","0","1","1000"],
     ["DEBUG","OBJECT","1"],
     ["READONLY"],
     ["READWRITE"],
@@ -1245,7 +1366,7 @@ var golden = `[
     ["TS.RANGE","1","1","1","COUNT","10"],
     ["TS.MRANGE","1","1","FILTER","1"],
     ["TS.MRANGE","1","1","COUNT","10","FILTER","1"],
-    ["TS.MRANGE","1","1","FILTER","1"],
+    ["TS.MREVRANGE","1","1","FILTER","1"],
     ["TS.MREVRANGE","1","1","COUNT","10","FILTER","1"],
     ["TS.MGET","FILTER","1"],
     ["TS.MGET","LATEST","FILTER","1"],
@@ -1284,5 +1405,17 @@ var golden = `[
     ["LATENCY","LATEST"],
     ["LATENCY","RESET"],
     ["CLUSTER","MYSHARDID"],
-    ["MODULE","LOADEX","/","CONFIG","k","v","ARGS","1","2"]
+    ["MODULE","LOADEX","/","CONFIG","k","v","ARGS","1","2"],
+    ["SET","1","2","IFEQ","3","EX","1"],
+    ["SET","1","2","IFEQ","3","GET","EX","1"],
+    ["SET","1","2","IFEQ","3"],
+    ["XAUTOCLAIM","stream","group","consumer","0","-","COUNT","2"],
+    ["DELEX","1","IFEQ","v"],
+    ["INCREX","1","BYINT","2","UBOUND","10","SATURATE","EX","60","ENX"],
+    ["INCREX","1","BYFLOAT","0.5","LBOUND","0"],
+    ["SET","1","2","IFNE","3","EX","1"],
+    ["SET","1","2","IFNE","3","GET","EX","1"],
+    ["SET","1","2","IFNE","3"],
+    ["XACKDEL","stream","group","KEEPREF","IDS","2","1-0","2-0"],
+    ["XDELEX","stream","KEEPREF","IDS","2","1-0","2-0"]
 ]`

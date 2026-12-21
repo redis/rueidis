@@ -1451,6 +1451,52 @@ func TestSingleClientLoadingRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("Dedicated DoMulti Retry on Loading keeps the batch intact", func(t *testing.T) {
+		client, m := setup()
+		attempts := 0
+		var batches [][]string
+		m.DoMultiFn = func(multi ...Completed) *redisresults {
+			attempts++
+			batch := make([]string, len(multi))
+			for i, cmd := range multi {
+				batch[i] = strings.Join(cmd.Commands(), " ")
+			}
+			batches = append(batches, batch)
+			if attempts == 1 {
+				return &redisresults{s: []RedisResult{
+					NewResult(strmsg('+', "OK"), nil),
+					NewResult(strmsg('-', "LOADING Valkey is loading the dataset in memory"), nil),
+				}}
+			}
+			return &redisresults{s: []RedisResult{
+				NewResult(strmsg('+', "OK1"), nil),
+				NewResult(strmsg('+', "OK2"), nil),
+			}}
+		}
+		m.AcquireFn = func() wire { return &mockWire{DoMultiFn: m.DoMultiFn} }
+
+		err := client.Dedicated(func(c DedicatedClient) error {
+			resps := c.DoMulti(context.Background(), c.B().Get().Key("a").Build(), c.B().Get().Key("b").Build())
+			if len(resps) != 2 {
+				t.Fatalf("unexpected response length %v", len(resps))
+			}
+			if v, err := resps[0].ToString(); err != nil || v != "OK1" {
+				t.Fatalf("unexpected response %v %v", v, err)
+			}
+			if v, err := resps[1].ToString(); err != nil || v != "OK2" {
+				t.Fatalf("unexpected response %v %v", v, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected err %v", err)
+		}
+		want := [][]string{{"GET a", "GET b"}, {"GET a", "GET b"}}
+		if !reflect.DeepEqual(batches, want) {
+			t.Fatalf("unexpected batches %v, expected %v", batches, want)
+		}
+	})
+
 	t.Run("Dedicated Do Retry on Loading", func(t *testing.T) {
 		client, m := setup()
 		attempts := 0
@@ -1500,6 +1546,54 @@ func TestSingleClientLoadingRetry(t *testing.T) {
 			t.Fatalf("unexpected err %v", err)
 		}
 	})
+}
+
+func testDoMultiConnLifetimeLeadingMulti(t *testing.T, client Client, conn *mockConn) {
+	t.Helper()
+
+	b := client.B()
+	commands := []Completed{b.Multi().Build(), b.Set().Key("a").Value("1").Build(), b.Exec().Build()}
+	replies := []RedisResult{
+		NewResult(strmsg('+', "OK"), nil),
+		NewResult(strmsg('+', "QUEUED"), nil),
+		NewResult(slicemsg('*', []RedisMessage{strmsg('+', "OK")}), nil),
+	}
+	const expiresAt, replayAt = 1, 0
+	assertDoMultiConnLifetimeReplay(t, client, conn, commands, replies, expiresAt, replayAt)
+}
+
+func assertDoMultiConnLifetimeReplay(t *testing.T, client Client, conn *mockConn, commands []Completed, replies []RedisResult, expiresAt, replayAt int) {
+	t.Helper()
+
+	firstAttempt := append([]RedisResult(nil), replies...)
+	expired := firstAttempt[expiresAt:]
+	for i := range expired {
+		expired[i] = NewErrorResult(errConnExpired)
+	}
+	batchCommands := func(multi []Completed) []string {
+		batch := make([]string, len(multi))
+		for i, cmd := range multi {
+			batch[i] = strings.Join(cmd.Commands(), " ")
+		}
+		return batch
+	}
+	initialBatch := batchCommands(commands)
+	var batches [][]string
+	conn.DoMultiFn = func(multi ...Completed) *redisresults {
+		batches = append(batches, batchCommands(multi))
+		if len(batches) == 1 {
+			return &redisresults{s: firstAttempt}
+		}
+		return &redisresults{s: replies[len(replies)-len(multi):]}
+	}
+
+	resps := client.DoMulti(t.Context(), commands...)
+	if want := [][]string{initialBatch, initialBatch[replayAt:]}; !reflect.DeepEqual(batches, want) {
+		t.Fatalf("batches = %v, want %v", batches, want)
+	}
+	if !reflect.DeepEqual(resps, replies) {
+		t.Fatalf("replies = %v, want %v", resps, replies)
+	}
 }
 
 func TestSingleClientConnLifetime(t *testing.T) {
@@ -1575,6 +1669,73 @@ func TestSingleClientConnLifetime(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("DoMulti ConnLifetime with leading MULTI", func(t *testing.T) {
+		client, m := setup()
+		t.Cleanup(client.Close)
+		testDoMultiConnLifetimeLeadingMulti(t, client, m)
+	})
+
+	for _, end := range []struct {
+		command  []string
+		reply    RedisResult
+		prefixed bool
+	}{
+		{command: []string{"DISCARD"}, reply: NewResult(strmsg('+', "OK"), nil)},
+		{command: []string{"RESET"}, reply: NewResult(strmsg('+', "RESET"), nil)},
+		{command: []string{"exec"}, reply: NewResult(slicemsg('*', []RedisMessage{strmsg('+', "OK")}), nil)},
+		{command: []string{"EXEC", "extra"}, reply: NewResult(strmsg('-', "EXECABORT wrong number of arguments for 'exec' command"), nil)},
+		{command: []string{"DISCARD"}, reply: NewResult(strmsg('+', "OK"), nil), prefixed: true},
+	} {
+		name := "DoMulti ConnLifetime after leading MULTI and "
+		if end.prefixed {
+			name = "DoMulti ConnLifetime after prefixed MULTI and "
+		}
+		t.Run(name+strings.Join(end.command, " "), func(t *testing.T) {
+			client, m := setup()
+			t.Cleanup(client.Close)
+
+			b := client.B()
+			commands := []Completed{b.Multi().Build(), b.Set().Key("a").Value("1").Build(),
+				b.Arbitrary(end.command...).Build(), b.Incr().Key("a").Build(), b.Ping().Build()}
+			replies := []RedisResult{
+				NewResult(strmsg('+', "OK"), nil), NewResult(strmsg('+', "QUEUED"), nil), end.reply,
+				{val: RedisMessage{typ: ':', intlen: 1}}, NewResult(strmsg('+', "PONG"), nil),
+			}
+			if end.prefixed {
+				commands = append([]Completed{b.Ping().Build()}, commands...)
+				replies = append([]RedisResult{NewResult(strmsg('+', "PONG"), nil)}, replies...)
+			}
+			pingIndex := len(commands) - 1
+			assertDoMultiConnLifetimeReplay(t, client, m, commands, replies, pingIndex, pingIndex)
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		prefixed bool
+	}{
+		{name: "DoMulti ConnLifetime after rejected MULTI"},
+		{name: "DoMulti ConnLifetime after prefixed rejected MULTI", prefixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, m := setup()
+			t.Cleanup(client.Close)
+
+			b := client.B()
+			commands := []Completed{b.Multi().Build(), b.Incr().Key("a").Build(), b.Ping().Build()}
+			replies := []RedisResult{
+				NewResult(strmsg('-', "NOPERM this user has no permissions to run the 'multi' command"), nil),
+				{val: RedisMessage{typ: ':', intlen: 1}}, NewResult(strmsg('+', "PONG"), nil),
+			}
+			if tc.prefixed {
+				commands = append([]Completed{b.Ping().Build()}, commands...)
+				replies = append([]RedisResult{NewResult(strmsg('+', "PONG"), nil)}, replies...)
+			}
+			pingIndex := len(commands) - 1
+			assertDoMultiConnLifetimeReplay(t, client, m, commands, replies, pingIndex, pingIndex)
+		})
+	}
 
 	t.Run("DoMulti ConnLifetime Transaction Block", func(t *testing.T) {
 		client, m := setup()
@@ -1721,6 +1882,7 @@ func BenchmarkSingleClient_DoCache(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	defer client.Close()
 	keys := make([]string, 10000)
 	for i := range 10000 {
 		keys[i] = strconv.Itoa(i)
@@ -1779,5 +1941,4 @@ func BenchmarkSingleClient_DoCache(b *testing.B) {
 		})
 		b.StopTimer()
 	})
-	client.Close()
 }
