@@ -39,6 +39,10 @@ services:
     image: redis:8.6.0-alpine
     ports:
       - "6382:6379"
+  compatvalkey92:
+    image: valkey/valkey:9.2-alpine
+    ports:
+      - "6383:6379"
   compat-redisearch:
     image: redis/redis-stack:7.4.0-v0
     ports:

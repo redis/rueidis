@@ -30,10 +30,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -71,21 +74,75 @@ func TestPExpireAtFarFuture(t *testing.T) {
 	}
 }
 
+func TestJSONMSetSlot(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		set  func(Cmdable, string, string) *StatusCmd
+	}{
+		{
+			name: "JSONMSet",
+			set: func(c Cmdable, first, second string) *StatusCmd {
+				return c.JSONMSet(context.Background(), first, "$", `{"a":1}`, second, "$", `{"b":2}`)
+			},
+		},
+		{
+			name: "JSONMSetArgs",
+			set: func(c Cmdable, first, second string) *StatusCmd {
+				return c.JSONMSetArgs(context.Background(), []JSONSetArgs{
+					{Key: first, Path: "$", Value: `{"a":1}`},
+					{Key: second, Path: "$", Value: `{"b":2}`},
+				})
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Run("same slot", func(t *testing.T) {
+				client := mock.NewClient(gomock.NewController(t), mock.WithSlotCheck())
+				expected := client.B().Get().Key("{json}:1").Build()
+				wantSlot := expected.Slot()
+				client.EXPECT().Do(gomock.Any(), mock.Match("JSON.MSET", "{json}:1", "$", `{"a":1}`, "{json}:2", "$", `{"b":2}`)).DoAndReturn(
+					func(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+						if cmd.Slot() != wantSlot {
+							t.Errorf("slot = %d, want %d", cmd.Slot(), wantSlot)
+						}
+						return mock.Result(mock.RedisString("OK"))
+					},
+				)
+				if err := tt.set(NewAdapter(client), "{json}:1", "{json}:2").Err(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			t.Run("cross slot", func(t *testing.T) {
+				client := mock.NewClient(gomock.NewController(t), mock.WithSlotCheck())
+				client.EXPECT().Do(gomock.Any(), gomock.Any()).Return(mock.Result(mock.RedisString("OK"))).AnyTimes()
+				defer func() {
+					if recover() == nil {
+						t.Error("expected a cross-slot panic")
+					}
+				}()
+				tt.set(NewAdapter(client), "{first}:1", "{second}:2")
+			})
+		})
+	}
+}
+
 var (
-	err                 error
-	ctx                 context.Context
-	clientresp2         rueidis.Client
-	clientsearchresp2   rueidis.Client
-	clusterresp2        rueidis.Client
-	clientresp3         rueidis.Client
-	clusterresp3        rueidis.Client
-	clientresp3redis86  rueidis.Client
-	adapterresp2        Cmdable
-	adaptersearchresp2  Cmdable
-	adaptercluster2     Cmdable
-	adapterresp3        Cmdable
-	adaptercluster3     Cmdable
-	adapterresp3redis86 Cmdable
+	err                  error
+	ctx                  context.Context
+	clientresp2          rueidis.Client
+	clientsearchresp2    rueidis.Client
+	clusterresp2         rueidis.Client
+	clientresp3          rueidis.Client
+	clusterresp3         rueidis.Client
+	clientresp3redis86   rueidis.Client
+	clientresp3valkey92  rueidis.Client
+	adapterresp2         Cmdable
+	adaptersearchresp2   Cmdable
+	adaptercluster2      Cmdable
+	adapterresp3         Cmdable
+	adaptercluster3      Cmdable
+	adapterresp3redis86  Cmdable
+	adapterresp3valkey92 Cmdable
 )
 
 var _ = BeforeSuite(func() {
@@ -108,6 +165,12 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 	adapterresp3redis86 = NewAdapter(clientresp3redis86)
+	clientresp3valkey92, err = rueidis.NewClient(rueidis.ClientOption{
+		InitAddress: []string{"127.0.0.1:6383"},
+		ClientName:  "rueidis",
+	})
+	Expect(err).NotTo(HaveOccurred())
+	adapterresp3valkey92 = NewAdapter(clientresp3valkey92)
 	clientresp2, err = rueidis.NewClient(rueidis.ClientOption{
 		InitAddress:  []string{"127.0.0.1:6356"},
 		ClientName:   "rueidis",
@@ -141,6 +204,10 @@ var _ = AfterSuite(func() {
 	Expect(adapterresp3redis86.Quit(ctx).Err()).NotTo(HaveOccurred())
 	clientresp3redis86.Close()
 
+	Expect(adapterresp3valkey92.FlushDB(ctx).Err()).NotTo(HaveOccurred())
+	Expect(adapterresp3valkey92.Quit(ctx).Err()).NotTo(HaveOccurred())
+	clientresp3valkey92.Close()
+
 	Expect(adapterresp2.FlushDB(ctx).Err()).NotTo(HaveOccurred())
 	Expect(adapterresp2.Quit(ctx).Err()).NotTo(HaveOccurred())
 	clientresp2.Close()
@@ -152,6 +219,9 @@ var _ = Describe("RESP3 Commands", func() {
 	testCluster(true)
 	testAdapterSearchRESP3()
 	testAdapterRedis86()
+	testAdapterValkey92()
+	testDelExSetIFNEAndXAckDel("Redis 8.6", &adapterresp3redis86)
+	testDelExSetIFNEAndXAckDel("Valkey 9.2", &adapterresp3valkey92)
 })
 
 var _ = Describe("RESP2 Commands", func() {
@@ -252,6 +322,17 @@ func testCluster(resp3 bool) {
 		})
 		It("ClusterSlaves", func() {
 			Expect(adapter.ClusterSlaves(ctx, "1").Err()).To(MatchError("Unknown node 1"))
+		})
+		It("should CLUSTER MYSHARDID", func() {
+			skipBeforeServerVersion(adapter, "7.2", "7.2", "CLUSTER MYSHARDID")
+			shardID, err := adapter.ClusterMyShardID(ctx).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(shardID).ToNot(BeEmpty())
+		})
+		It("should CLUSTER SAVECONFIG", func() {
+			res, err := adapter.ClusterSaveConfig(ctx).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal("OK"))
 		})
 	})
 }
@@ -6856,6 +6937,122 @@ func testAdapter(resp3 bool) {
 			Expect(rueidis.IsRedisNil(err)).To(BeTrue())
 		})
 
+		It("should XRead LastEntry", Label("NonRedisEnterprise"), func() {
+			skipBeforeServerVersion(adapter, "8.0", "7.4", "XREAD +")
+			res, err := adapter.XRead(ctx, XReadArgs{
+				Streams: []string{"stream"},
+				Count:   2, // we expect 1 message
+				Block:   -1,
+				ID:      "+",
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal([]XStream{
+				{
+					Stream: "stream",
+					Messages: []XMessage{
+						{ID: "3-0", Values: map[string]any{"tres": "troix"}},
+					},
+				},
+			}))
+		})
+
+		It("should XRead LastEntry from two streams", Label("NonRedisEnterprise"), func() {
+			skipBeforeServerVersion(adapter, "8.0", "7.4", "XREAD +")
+			res, err := adapter.XRead(ctx, XReadArgs{
+				Streams: []string{"stream", "stream"},
+				Block:   -1,
+				ID:      "+",
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal([]XStream{
+				{
+					Stream: "stream",
+					Messages: []XMessage{
+						{ID: "3-0", Values: map[string]any{"tres": "troix"}},
+					},
+				},
+				{
+					Stream: "stream",
+					Messages: []XMessage{
+						{ID: "3-0", Values: map[string]any{"tres": "troix"}},
+					},
+				},
+			}))
+		})
+
+		It("should XRead LastEntry blocks", Label("NonRedisEnterprise"), func() {
+			skipBeforeServerVersion(adapter, "8.0", "7.4", "XREAD +")
+			writeCtx, cancelWrite := context.WithCancel(ctx)
+			isXReadBlocked := func() bool {
+				list, err := adapter.ClientList(writeCtx).Result()
+				if err != nil {
+					return false
+				}
+				for _, line := range strings.Split(list, "\n") {
+					hasBlocked, hasXRead := false, false
+					for _, field := range strings.Fields(line) {
+						if flags, ok := strings.CutPrefix(field, "flags="); ok && strings.ContainsRune(flags, 'b') {
+							hasBlocked = true
+						} else if field == "cmd=xread" {
+							hasXRead = true
+						}
+					}
+					if hasBlocked && hasXRead {
+						return true
+					}
+				}
+				return false
+			}
+			start := time.Now()
+			done := make(chan struct{})
+			defer func() {
+				cancelWrite()
+				Eventually(done, 5*time.Second).Should(BeClosed())
+			}()
+			go func() {
+				defer close(done)
+				defer GinkgoRecover()
+
+				Eventually(func() bool {
+					return writeCtx.Err() != nil || isXReadBlocked()
+				}, 2*time.Second, 10*time.Millisecond).Should(BeTrue())
+				if writeCtx.Err() != nil {
+					return
+				}
+				select {
+				case <-writeCtx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+				id, err := adapter.XAdd(writeCtx, XAddArgs{
+					Stream: "empty",
+					ID:     "4-0",
+					Values: map[string]any{"quatro": "quatre"},
+				}).Result()
+				if writeCtx.Err() != nil {
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(id).To(Equal("4-0"))
+			}()
+
+			res, err := adapter.XRead(ctx, XReadArgs{
+				Streams: []string{"empty"},
+				Block:   2 * time.Second,
+				ID:      "+",
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(time.Since(start)).To(BeNumerically(">=", 100*time.Millisecond))
+			Expect(res).To(Equal([]XStream{
+				{
+					Stream: "empty",
+					Messages: []XMessage{
+						{ID: "4-0", Values: map[string]any{"quatro": "quatre"}},
+					},
+				},
+			}))
+		})
+
 		Describe("group", func() {
 			BeforeEach(func() {
 				err := adapter.XGroupCreate(ctx, "stream", "group", "0").Err()
@@ -7964,6 +8161,52 @@ func testAdapter(resp3 bool) {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(value.Number).To(Equal(42))
 		})
+
+		It("should process command with special chars", func() {
+			set := adapter.Set(ctx, "key", "hello1\r\nhello2\r\n", 0)
+			Expect(set.Err()).NotTo(HaveOccurred())
+			Expect(set.Val()).To(Equal("OK"))
+
+			get := adapter.Get(ctx, "key")
+			Expect(get.Err()).NotTo(HaveOccurred())
+			Expect(get.Val()).To(Equal("hello1\r\nhello2\r\n"))
+		})
+
+		It("should set and scan time", func() {
+			tm := time.Now()
+			err := adapter.Set(ctx, "now", tm, 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			var tm2 time.Time
+			err = adapter.Get(ctx, "now").Scan(&tm2)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(tm2).To(BeTemporally("==", tm))
+		})
+
+		It("should set and scan durations", func() {
+			duration := 10 * time.Minute
+			err := adapter.Set(ctx, "duration", duration, 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			var duration2 time.Duration
+			err = adapter.Get(ctx, "duration").Scan(&duration2)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(duration2).To(Equal(duration))
+		})
+
+		It("should set and scan net.IP", func() {
+			ip := net.ParseIP("192.168.1.1")
+			err := adapter.Set(ctx, "ip", ip, 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			var ip2 net.IP
+			err = adapter.Get(ctx, "ip").Scan(&ip2)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(ip2).To(Equal(ip))
+		})
 	})
 
 	Describe("Pub/Sub", func() {
@@ -8045,6 +8288,21 @@ func testAdapter(resp3 bool) {
 			).Result()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(vals).To(BeEmpty())
+		})
+
+		It("propagates NOSCRIPT errors on EVALSHA of an unknown digest", func() {
+			digest := make([]byte, 32)
+			_, err := rand.Read(digest)
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = adapter.EvalSha(
+				ctx,
+				fmt.Sprintf("%x", sha1.Sum(digest)),
+				[]string{},
+				nil,
+			).Result()
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, ErrNoScript)).To(BeTrue())
 		})
 
 		It("script load", func() {
@@ -8198,6 +8456,31 @@ func testAdapterCache(resp3 bool) {
 			).Result()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(vals).To(BeEmpty())
+		})
+
+		It("propagates NOSCRIPT errors on EVALSHA_RO of an unknown digest", func() {
+			skipBeforeServerVersion(adapter, "7.2", "7.0", "EVALSHA_RO")
+			digest := make([]byte, 32)
+			_, err := rand.Read(digest)
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = adapter.EvalShaRO(
+				ctx,
+				fmt.Sprintf("%x", sha1.Sum(digest)),
+				[]string{},
+				nil,
+			).Result()
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, ErrNoScript)).To(BeTrue())
+
+			// Client-side caching of scripts needs exactly one key.
+			_, err = adapter.Cache(time.Minute).EvalShaRO(
+				ctx,
+				fmt.Sprintf("%x", sha1.Sum(digest)),
+				[]string{"key"},
+				nil,
+			).Result()
+			Expect(errors.Is(err, ErrNoScript)).To(BeTrue())
 		})
 	})
 
@@ -14014,6 +14297,596 @@ func testAdapterRedis86() {
 			val, err := adapter.Get(ctx, "key").Result()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(val).To(Equal("new"))
+		})
+	})
+}
+
+// testDelExSetIFNEAndXAckDel registers the DELEX, SET IFNE, XACKDEL, and XDELEX specs
+// for one server; CI runs them against both Redis 8.6 and Valkey 9.2.
+func testDelExSetIFNEAndXAckDel(server string, client *Cmdable) {
+	Describe("DELEX, SET IFNE, XACKDEL, and XDELEX on "+server, func() {
+		var adapter Cmdable
+
+		BeforeEach(func() {
+			adapter = *client
+			Expect(adapter.FlushDB(ctx).Err()).NotTo(HaveOccurred())
+			Expect(adapter.FlushAll(ctx).Err()).NotTo(HaveOccurred())
+		})
+
+		It("should DelExArgs when value matches", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			err := adapter.Set(ctx, "lock", "token-123", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			deleted := adapter.DelExArgs(ctx, "lock", DelExArgs{
+				Mode:       "IFEQ",
+				MatchValue: "token-123",
+			})
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(1)))
+
+			get := adapter.Get(ctx, "lock")
+			Expect(get.Err()).To(Equal(Nil))
+		})
+
+		It("should DelExArgs fail when value does not match", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			err := adapter.Set(ctx, "lock", "token-123", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			deleted := adapter.DelExArgs(ctx, "lock", DelExArgs{
+				Mode:       "IFEQ",
+				MatchValue: "wrong-token",
+			})
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(0)))
+
+			val, err := adapter.Get(ctx, "lock").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("token-123"))
+		})
+
+		It("should DelExArgs on non-existent key", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			deleted := adapter.DelExArgs(ctx, "nonexistent", DelExArgs{
+				Mode:       "IFEQ",
+				MatchValue: "any-value",
+			})
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(0)))
+		})
+
+		It("should DelExArgs with IFEQ", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			err := adapter.Set(ctx, "temp-key", "temp-value", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			args := DelExArgs{
+				Mode:       "IFEQ",
+				MatchValue: "temp-value",
+			}
+			deleted := adapter.DelExArgs(ctx, "temp-key", args)
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(1)))
+
+			get := adapter.Get(ctx, "temp-key")
+			Expect(get.Err()).To(Equal(Nil))
+		})
+
+		It("should DelExArgs with IFNE", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			err := adapter.Set(ctx, "key", "temporary", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			args := DelExArgs{
+				Mode:       "IFNE",
+				MatchValue: "permanent",
+			}
+			deleted := adapter.DelExArgs(ctx, "key", args)
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(1)))
+
+			get := adapter.Get(ctx, "key")
+			Expect(get.Err()).To(Equal(Nil))
+		})
+
+		It("should DelExArgs with IFNE fail when value matches", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "DELEX")
+
+			err := adapter.Set(ctx, "key", "permanent", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			args := DelExArgs{
+				Mode:       "IFNE",
+				MatchValue: "permanent",
+			}
+			deleted := adapter.DelExArgs(ctx, "key", args)
+			Expect(deleted.Err()).NotTo(HaveOccurred())
+			Expect(deleted.Val()).To(Equal(int64(0)))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("permanent"))
+		})
+
+		It("should SetIFNE when value does not match", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "SET IFNE")
+
+			err := adapter.Set(ctx, "key", "pending", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			result := adapter.SetIFNE(ctx, "key", "processing", "completed", 0)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("OK"))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("processing"))
+		})
+
+		It("should SetIFNE fail when value matches", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "SET IFNE")
+
+			err := adapter.Set(ctx, "key", "completed", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			result := adapter.SetIFNE(ctx, "key", "processing", "completed", 0)
+			Expect(result.Err()).To(Equal(Nil))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("completed"))
+		})
+
+		It("should SetArgs with IFNE", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "SET IFNE")
+
+			err := adapter.Set(ctx, "status", "pending", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			args := SetArgs{
+				Mode:       "IFNE",
+				MatchValue: "completed",
+				TTL:        30 * time.Minute,
+			}
+			result := adapter.SetArgs(ctx, "status", "processing", args)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("OK"))
+
+			val, err := adapter.Get(ctx, "status").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("processing"))
+
+			ttl, err := adapter.TTL(ctx, "status").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttl).To(BeNumerically(">", 29*time.Minute))
+			Expect(ttl).To(BeNumerically("<=", 30*time.Minute))
+		})
+
+		It("should SetIFNEGet return previous value", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.4", "SET IFNE")
+
+			err := adapter.Set(ctx, "key", "pending", 0).Err()
+			Expect(err).NotTo(HaveOccurred())
+
+			result := adapter.SetIFNEGet(ctx, "key", "processing", "completed", 0)
+			Expect(result.Err()).NotTo(HaveOccurred())
+			Expect(result.Val()).To(Equal("pending"))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("processing"))
+		})
+
+		It("should XAckDel", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.2", "XACKDEL")
+
+			Expect(adapter.XAdd(ctx, XAddArgs{Stream: "stream", ID: "1-0", Values: map[string]any{"uno": "un"}}).Err()).NotTo(HaveOccurred())
+			Expect(adapter.XAdd(ctx, XAddArgs{Stream: "stream", ID: "2-0", Values: map[string]any{"dos": "deux"}}).Err()).NotTo(HaveOccurred())
+
+			err := adapter.XGroupCreate(ctx, "stream", "testgroup", "0").Err()
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				Expect(adapter.XGroupDestroy(ctx, "stream", "testgroup").Err()).NotTo(HaveOccurred())
+			})
+
+			_, err = adapter.XReadGroup(ctx, XReadGroupArgs{
+				Group:    "testgroup",
+				Consumer: "testconsumer",
+				Streams:  []string{"stream", ">"},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+
+			n, err := adapter.XAckDel(ctx, "stream", "testgroup", "KEEPREF", "1-0", "2-0", "9-0").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(n).To(Equal([]any{int64(1), int64(1), int64(-1)}))
+
+			length, err := adapter.XLen(ctx, "stream").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(length).To(Equal(int64(0)))
+
+			pending, err := adapter.XPending(ctx, "stream", "testgroup").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pending.Count).To(Equal(int64(0)))
+		})
+
+		It("should XDelEx", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.2", "XDELEX")
+
+			Expect(adapter.XAdd(ctx, XAddArgs{Stream: "stream", ID: "1-0", Values: map[string]any{"uno": "un"}}).Err()).NotTo(HaveOccurred())
+			Expect(adapter.XAdd(ctx, XAddArgs{Stream: "stream", ID: "2-0", Values: map[string]any{"dos": "deux"}}).Err()).NotTo(HaveOccurred())
+
+			n, err := adapter.XDelEx(ctx, "stream", "KEEPREF", "1-0", "2-0", "9-0").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(n).To(Equal([]any{int64(1), int64(1), int64(-1)}))
+
+			length, err := adapter.XLen(ctx, "stream").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(length).To(Equal(int64(0)))
+		})
+	})
+}
+
+func testAdapterValkey92() {
+	Describe("Valkey 9.2+ commands", func() {
+		var adapter Cmdable
+
+		BeforeEach(func() {
+			adapter = adapterresp3valkey92
+			Expect(adapter.FlushDB(ctx).Err()).NotTo(HaveOccurred())
+			Expect(adapter.FlushAll(ctx).Err()).NotTo(HaveOccurred())
+		})
+
+		It("should IncrEXInt default", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "10", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(11)))
+			Expect(res.AppliedIncrement).To(Equal(int64(1)))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("11"))
+		})
+
+		It("should IncrEXInt on missing key", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			res, err := adapter.IncrEXInt(ctx, "missing", IncrEXIntArgs{}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 1, AppliedIncrement: 1}))
+
+			val, err := adapter.Get(ctx, "missing").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("1"))
+		})
+
+		It("should IncrEXInt BYINT", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "20", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{By: 4, HasBy: true}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(24)))
+			Expect(res.AppliedIncrement).To(Equal(int64(4)))
+		})
+
+		It("should IncrEXFloat with bounds", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "1.5", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXFloat(ctx, "key", IncrEXFloatArgs{
+				By:        0.25,
+				LBound:    0,
+				HasLBound: true,
+				UBound:    2,
+				HasUBound: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(BeNumerically("~", 1.75, 1e-9))
+			Expect(res.AppliedIncrement).To(BeNumerically("~", 0.25, 1e-9))
+		})
+
+		It("should IncrEXFloat out-of-bounds default rejects", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "1.5", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXFloat(ctx, "key", IncrEXFloatArgs{
+				By:        1.0,
+				UBound:    2.0,
+				HasUBound: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(BeNumerically("~", 1.5, 1e-9))
+			Expect(res.AppliedIncrement).To(BeNumerically("~", 0.0, 1e-9))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("1.5"))
+		})
+
+		It("should IncrEXFloat saturating overflow", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "1.8", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXFloat(ctx, "key", IncrEXFloatArgs{
+				By:        0.7,
+				UBound:    2,
+				HasUBound: true,
+				Saturate:  true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(BeNumerically("~", 2.0, 1e-9))
+			Expect(res.AppliedIncrement).To(BeNumerically("~", 0.2, 1e-9))
+		})
+
+		It("should IncrEXFloat reject an increment past a UBOUND near float64 max", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "1e308", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXFloat(ctx, "key", IncrEXFloatArgs{
+				By:        5e307,
+				UBound:    1.2e308,
+				HasUBound: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(1e308))
+			Expect(res.AppliedIncrement).To(Equal(0.0))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("1e308"))
+		})
+
+		It("should IncrEXInt out-of-bounds default rejects", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "10", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 5, HasBy: true,
+				UBound: 12, HasUBound: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(10)))
+			Expect(res.AppliedIncrement).To(Equal(int64(0)))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("10"))
+		})
+
+		It("should IncrEXInt out-of-bounds with LBOUND default rejects", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "5", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+				LBound: 10, HasLBound: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(5)))
+			Expect(res.AppliedIncrement).To(Equal(int64(0)))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("5"))
+		})
+
+		It("should IncrEXInt with EX expiration and ENX", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "40", 0).Err()).NotTo(HaveOccurred())
+			ttl0, err := adapter.TTL(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttl0).To(Equal(time.Duration(-1)))
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 2, HasBy: true,
+				Expiration: &ExpirationOption{Mode: EX, Value: 60},
+				ENX:        true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(42)))
+			Expect(res.AppliedIncrement).To(Equal(int64(2)))
+
+			ttl1, err := adapter.TTL(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttl1).To(BeNumerically(">", 50*time.Second))
+			Expect(ttl1).To(BeNumerically("<=", 60*time.Second))
+			exp1, err := adapter.PExpireTime(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exp1).To(BeNumerically(">", 0))
+
+			// ENX should NOT replace an existing TTL.
+			res, err = adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 3, HasBy: true,
+				Expiration: &ExpirationOption{Mode: EX, Value: 600},
+				ENX:        true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(45)))
+			Expect(res.AppliedIncrement).To(Equal(int64(3)))
+
+			exp2, err := adapter.PExpireTime(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exp2).To(Equal(exp1))
+		})
+
+		It("should IncrEXInt with PX, EXAT, and PXAT", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			res, err := adapter.IncrEXInt(ctx, "px-key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+				Expiration: &ExpirationOption{Mode: PX, Value: 30000},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 1, AppliedIncrement: 1}))
+			pttl, err := adapter.PTTL(ctx, "px-key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pttl).To(BeNumerically(">", 25*time.Second))
+			Expect(pttl).To(BeNumerically("<=", 30*time.Second))
+
+			futureSec := time.Now().Add(2 * time.Minute).Unix()
+			res, err = adapter.IncrEXInt(ctx, "exat-key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+				Expiration: &ExpirationOption{Mode: EXAT, Value: futureSec},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 1, AppliedIncrement: 1}))
+			exatExpiry, err := adapter.ExpireTime(ctx, "exat-key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exatExpiry).To(Equal(time.Duration(futureSec) * time.Second))
+
+			futureMs := time.Now().Add(2 * time.Minute).UnixMilli()
+			res, err = adapter.IncrEXInt(ctx, "pxat-key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+				Expiration: &ExpirationOption{Mode: PXAT, Value: futureMs},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 1, AppliedIncrement: 1}))
+			pxatExpiry, err := adapter.PExpireTime(ctx, "pxat-key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pxatExpiry).To(Equal(time.Duration(futureMs) * time.Millisecond))
+		})
+
+		It("should IncrEXInt SATURATE clamps to LBOUND with negative increment", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "credits", "50", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "credits", IncrEXIntArgs{
+				By: -1, HasBy: true,
+				LBound: 0, HasLBound: true,
+				Saturate: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(49)))
+			Expect(res.AppliedIncrement).To(Equal(int64(-1)))
+
+			res, err = adapter.IncrEXInt(ctx, "credits", IncrEXIntArgs{
+				By: -100, HasBy: true,
+				LBound: 0, HasLBound: true,
+				Saturate: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(0)))
+			Expect(res.AppliedIncrement).To(Equal(int64(-49)))
+		})
+
+		It("should IncrEXInt PERSIST removes TTL", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "1", 60*time.Second).Err()).NotTo(HaveOccurred())
+			ttlBefore, err := adapter.TTL(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttlBefore).To(BeNumerically(">", 0))
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+				Expiration: &ExpirationOption{Mode: PERSIST},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 2, AppliedIncrement: 1}))
+
+			ttlAfter, err := adapter.TTL(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ttlAfter).To(Equal(time.Duration(-1)))
+		})
+
+		It("should IncrEXInt SATURATE without bounds clamps to LLONG_MAX", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			// Start near LLONG_MAX; with no UBOUND the server should clamp to LLONG_MAX.
+			Expect(adapter.Set(ctx, "key", "9223372036854775800", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 1000, HasBy: true,
+				Saturate: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(math.MaxInt64)))
+			Expect(res.AppliedIncrement).To(Equal(int64(math.MaxInt64 - 9223372036854775800)))
+		})
+
+		It("should IncrEXInt SATURATE without bounds clamps to LLONG_MIN", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "-9223372036854775800", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: -1000, HasBy: true,
+				Saturate: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(math.MinInt64)))
+			Expect(res.AppliedIncrement).To(Equal(int64(-8)))
+		})
+
+		It("should IncrEXInt reject an int64 overflow without SATURATE", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "9223372036854775800", 0).Err()).NotTo(HaveOccurred())
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 1000, HasBy: true,
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).To(Equal(IncrEXIntResult{Value: 9223372036854775800, AppliedIncrement: 0}))
+
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("9223372036854775800"))
+		})
+
+		It("should IncrEXInt default reject leaves TTL untouched", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "10", 60*time.Second).Err()).NotTo(HaveOccurred())
+			expBefore, err := adapter.PExpireTime(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(expBefore).To(BeNumerically(">", 0))
+
+			res, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 5, HasBy: true,
+				UBound: 12, HasUBound: true,
+				Expiration: &ExpirationOption{Mode: EX, Value: 6000},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Value).To(Equal(int64(10)))
+			Expect(res.AppliedIncrement).To(Equal(int64(0)))
+
+			expAfter, err := adapter.PExpireTime(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(expAfter).To(Equal(expBefore))
+		})
+
+		It("should IncrEXInt on non-numeric key returns error", func() {
+			skipBeforeServerVersion(adapter, "9.2", "8.8", "INCREX")
+
+			Expect(adapter.Set(ctx, "key", "not-a-number", 0).Err()).NotTo(HaveOccurred())
+
+			_, err := adapter.IncrEXInt(ctx, "key", IncrEXIntArgs{
+				By: 1, HasBy: true,
+			}).Result()
+			Expect(err).To(MatchError(ContainSubstring("not an integer")))
+			val, err := adapter.Get(ctx, "key").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("not-a-number"))
 		})
 	})
 }

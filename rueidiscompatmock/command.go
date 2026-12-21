@@ -464,6 +464,34 @@ func (e *ExpectedXStreamSlice) SetErr(err error) {
 	e.exp.setErr(err)
 }
 
+type ExpectedIncrEXInt struct{ exp *expectation }
+
+func (e *ExpectedIncrEXInt) SetVal(v rueidiscompat.IncrEXIntResult) {
+	e.exp.resultSet = true
+	e.exp.result = mock.Result(mock.RedisArray(
+		mock.RedisInt64(v.Value),
+		mock.RedisInt64(v.AppliedIncrement),
+	))
+}
+
+func (e *ExpectedIncrEXInt) SetErr(err error) {
+	e.exp.setErr(err)
+}
+
+type ExpectedIncrEXFloat struct{ exp *expectation }
+
+func (e *ExpectedIncrEXFloat) SetVal(v rueidiscompat.IncrEXFloatResult) {
+	e.exp.resultSet = true
+	e.exp.result = mock.Result(mock.RedisArray(
+		mock.RedisFloat64(v.Value),
+		mock.RedisFloat64(v.AppliedIncrement),
+	))
+}
+
+func (e *ExpectedIncrEXFloat) SetErr(err error) {
+	e.exp.setErr(err)
+}
+
 type ExpectedCmd struct{ exp *expectation }
 
 func (e *ExpectedCmd) SetVal(v any) {

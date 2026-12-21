@@ -29,6 +29,7 @@ package rueidiscompat
 import (
 	"context"
 	"encoding"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -52,6 +53,12 @@ const (
 )
 
 var Nil = rueidis.Nil
+
+// ErrNoScript is returned in place of the server's NOSCRIPT error by EvalSha and EvalShaRO,
+// including in pipelines and transactions, and by CacheCompat's EvalShaRO.
+//
+//lint:ignore ST1005 matches go-redis's ErrNoScript text
+var ErrNoScript = errors.New("NOSCRIPT No matching script. Please use EVAL.")
 
 type Cmdable interface {
 	CoreCmdable
@@ -80,6 +87,7 @@ type CoreCmdable interface {
 	Ping(ctx context.Context) *StatusCmd
 	Quit(ctx context.Context) *StatusCmd
 	Del(ctx context.Context, keys ...string) *IntCmd
+	DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd
 	Unlink(ctx context.Context, keys ...string) *IntCmd
 	Dump(ctx context.Context, key string) *StringCmd
 	Exists(ctx context.Context, keys ...string) *IntCmd
@@ -125,6 +133,8 @@ type CoreCmdable interface {
 	Incr(ctx context.Context, key string) *IntCmd
 	IncrBy(ctx context.Context, key string, value int64) *IntCmd
 	IncrByFloat(ctx context.Context, key string, value float64) *FloatCmd
+	IncrEXInt(ctx context.Context, key string, a IncrEXIntArgs) *IncrEXIntCmd
+	IncrEXFloat(ctx context.Context, key string, a IncrEXFloatArgs) *IncrEXFloatCmd
 	MGet(ctx context.Context, keys ...string) *SliceCmd
 	MSet(ctx context.Context, values ...any) *StatusCmd
 	MSetNX(ctx context.Context, values ...any) *BoolCmd
@@ -136,6 +146,8 @@ type CoreCmdable interface {
 	SetNX(ctx context.Context, key string, value any, expiration time.Duration) *BoolCmd
 	SetIFEQ(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StatusCmd
 	SetIFEQGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd
+	SetIFNE(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StatusCmd
+	SetIFNEGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd
 	SetXX(ctx context.Context, key string, value any, expiration time.Duration) *BoolCmd
 	SetRange(ctx context.Context, key string, offset int64, value string) *IntCmd
 	StrLen(ctx context.Context, key string) *IntCmd
@@ -246,6 +258,7 @@ type CoreCmdable interface {
 
 	XAdd(ctx context.Context, a XAddArgs) *StringCmd
 	XDel(ctx context.Context, stream string, ids ...string) *IntCmd
+	XDelEx(ctx context.Context, stream string, mode string, ids ...string) *SliceCmd
 	XLen(ctx context.Context, stream string) *IntCmd
 	XRange(ctx context.Context, stream, start, stop string) *XMessageSliceCmd
 	XRangeN(ctx context.Context, stream, start, stop string, count int64) *XMessageSliceCmd
@@ -261,6 +274,7 @@ type CoreCmdable interface {
 	XGroupDelConsumer(ctx context.Context, stream, group, consumer string) *IntCmd
 	XReadGroup(ctx context.Context, a XReadGroupArgs) *XStreamSliceCmd
 	XAck(ctx context.Context, stream, group string, ids ...string) *IntCmd
+	XAckDel(ctx context.Context, stream, group, mode string, ids ...string) *SliceCmd
 	XNack(ctx context.Context, a XNackArgs) *IntCmd
 	XPending(ctx context.Context, stream, group string) *XPendingCmd
 	XPendingExt(ctx context.Context, a XPendingExtArgs) *XPendingExtCmd
@@ -772,6 +786,29 @@ func (c *Compat) Del(ctx context.Context, keys ...string) *IntCmd {
 	return newIntCmd(resp)
 }
 
+// DelExArgs runs `DELEX key [IFEQ|IFNE|IFDEQ|IFDNE match]` (Redis 8.4+, Valkey 9.2+).
+// Valkey requires Mode IFEQ or IFNE; the IFDEQ and IFDNE modes and an empty Mode, which
+// deletes unconditionally, are Redis only.
+func (c *Compat) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd {
+	cmd := c.client.B().Arbitrary("DELEX").Keys(key)
+	switch mode := strings.ToUpper(a.Mode); mode {
+	case "IFEQ", "IFNE":
+		if a.MatchValue == nil {
+			panic(fmt.Sprintf("redis: DelExArgs with Mode %s requires non-nil MatchValue", mode))
+		}
+		cmd = cmd.Args(mode, str(a.MatchValue))
+	case "IFDEQ", "IFDNE":
+		cmd = cmd.Args(mode)
+		if a.MatchDigest != 0 {
+			cmd = cmd.Args(fmt.Sprintf("%016x", a.MatchDigest))
+		}
+	case "":
+	default:
+		panic(fmt.Sprintf("invalid mode for DELEX: %s", a.Mode))
+	}
+	return newIntCmd(c.client.Do(ctx, cmd.Build()))
+}
+
 func (c *Compat) Unlink(ctx context.Context, keys ...string) *IntCmd {
 	cmd := c.client.B().Unlink().Key(keys...).Build()
 	resp := c.client.Do(ctx, cmd)
@@ -1122,6 +1159,61 @@ func (c *Compat) IncrByFloat(ctx context.Context, key string, increment float64)
 	return newFloatCmd(resp)
 }
 
+// appendIncrEXTail appends the INCREX expiration and ENX clauses. As in go-redis, modes
+// other than EX, PX, EXAT, PXAT and PERSIST (KEEPTTL included) add no expiration clause,
+// which keeps the key's TTL.
+func appendIncrEXTail(cmd cmds.Arbitrary, exp *ExpirationOption, enx bool) cmds.Arbitrary {
+	if exp != nil {
+		switch exp.Mode {
+		case EX, PX, EXAT, PXAT:
+			cmd = cmd.Args(string(exp.Mode), strconv.FormatInt(exp.Value, 10))
+		case PERSIST:
+			cmd = cmd.Args(string(PERSIST))
+		}
+	}
+	if enx {
+		cmd = cmd.Args("ENX")
+	}
+	return cmd
+}
+
+// IncrEXInt runs `INCREX key [BYINT amount] [LBOUND v] [UBOUND v] [SATURATE] [EX|PX|EXAT|PXAT|PERSIST] [ENX]`
+// (Valkey 9.2+, Redis 8.8+).
+func (c *Compat) IncrEXInt(ctx context.Context, key string, a IncrEXIntArgs) *IncrEXIntCmd {
+	cmd := c.client.B().Arbitrary("INCREX").Keys(key)
+	if a.HasBy {
+		cmd = cmd.Args("BYINT", strconv.FormatInt(a.By, 10))
+	}
+	if a.HasLBound {
+		cmd = cmd.Args("LBOUND", strconv.FormatInt(a.LBound, 10))
+	}
+	if a.HasUBound {
+		cmd = cmd.Args("UBOUND", strconv.FormatInt(a.UBound, 10))
+	}
+	if a.Saturate {
+		cmd = cmd.Args("SATURATE")
+	}
+	cmd = appendIncrEXTail(cmd, a.Expiration, a.ENX)
+	return newIncrEXIntCmd(c.client.Do(ctx, cmd.Build()))
+}
+
+// IncrEXFloat runs `INCREX key BYFLOAT amount [LBOUND v] [UBOUND v] [SATURATE] [EX|PX|EXAT|PXAT|PERSIST] [ENX]`
+// (Valkey 9.2+, Redis 8.8+).
+func (c *Compat) IncrEXFloat(ctx context.Context, key string, a IncrEXFloatArgs) *IncrEXFloatCmd {
+	cmd := c.client.B().Arbitrary("INCREX").Keys(key).Args("BYFLOAT", strconv.FormatFloat(a.By, 'f', -1, 64))
+	if a.HasLBound {
+		cmd = cmd.Args("LBOUND", strconv.FormatFloat(a.LBound, 'f', -1, 64))
+	}
+	if a.HasUBound {
+		cmd = cmd.Args("UBOUND", strconv.FormatFloat(a.UBound, 'f', -1, 64))
+	}
+	if a.Saturate {
+		cmd = cmd.Args("SATURATE")
+	}
+	cmd = appendIncrEXTail(cmd, a.Expiration, a.ENX)
+	return newIncrEXFloatCmd(c.client.Do(ctx, cmd.Build()))
+}
+
 func (c *Compat) MGet(ctx context.Context, keys ...string) *SliceCmd {
 	cmd := c.client.B().Mget().Key(keys...).Build()
 	resp := c.client.Do(ctx, cmd)
@@ -1243,9 +1335,9 @@ func (c *Compat) SetArgs(ctx context.Context, key string, value any, a SetArgs) 
 	switch mode := strings.ToUpper(a.Mode); mode {
 	case "XX", "NX":
 		cmd = cmd.Args(mode)
-	case "IFEQ":
+	case "IFEQ", "IFNE":
 		if a.MatchValue == nil {
-			panic("redis: SetArgs with Mode IFEQ requires non-nil MatchValue")
+			panic(fmt.Sprintf("redis: SetArgs with Mode %s requires non-nil MatchValue", mode))
 		}
 		cmd = cmd.Args(mode, str(a.MatchValue))
 	case "":
@@ -1307,6 +1399,43 @@ func (c *Compat) SetIFEQ(ctx context.Context, key string, value any, matchValue 
 // previous value of the key (Nil when the key did not exist).
 func (c *Compat) SetIFEQGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd {
 	get := c.client.B().Set().Key(key).Value(str(value)).Ifeq(str(matchValue)).Get()
+	var cmd rueidis.Completed
+	switch {
+	case expiration == KeepTTL:
+		cmd = get.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = get.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = get.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = get.Build()
+	}
+	return newStringCmd(c.client.Do(ctx, cmd))
+}
+
+// SetIFNE runs `SET key value IFNE match-value [EX|PX|KEEPTTL]` (Valkey 9.2+, Redis 8.4+).
+// The key is set when it is missing or its value differs from matchValue: the result is "OK"
+// when it was set, and Nil when it was not. Zero expiration means no expiration.
+func (c *Compat) SetIFNE(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StatusCmd {
+	cond := c.client.B().Set().Key(key).Value(str(value)).Ifne(str(matchValue))
+	var cmd rueidis.Completed
+	switch {
+	case expiration == KeepTTL:
+		cmd = cond.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = cond.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = cond.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = cond.Build()
+	}
+	return newStatusCmd(c.client.Do(ctx, cmd))
+}
+
+// SetIFNEGet runs `SET key value IFNE match-value GET [EX|PX|KEEPTTL]` (Valkey 9.2+, Redis 8.4+)
+// and returns the key's previous value whether or not it was set (Nil when the key did not exist).
+func (c *Compat) SetIFNEGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd {
+	get := c.client.B().Set().Key(key).Value(str(value)).Ifne(str(matchValue)).Get()
 	var cmd rueidis.Completed
 	switch {
 	case expiration == KeepTTL:
@@ -2252,6 +2381,17 @@ func (c *Compat) XDel(ctx context.Context, stream string, ids ...string) *IntCmd
 	return newIntCmd(resp)
 }
 
+// XDelEx runs `XDELEX stream [KEEPREF|DELREF|ACKED] IDS numids id [id ...]` (Valkey 9.2+, Redis 8.2+).
+// An empty mode is omitted, so the server default (KEEPREF) applies.
+func (c *Compat) XDelEx(ctx context.Context, stream string, mode string, ids ...string) *SliceCmd {
+	cmd := c.client.B().Arbitrary("XDELEX").Keys(stream)
+	if mode != "" {
+		cmd = cmd.Args(mode)
+	}
+	cmd = cmd.Args("IDS", strconv.Itoa(len(ids))).Args(ids...)
+	return newSliceCmd(c.client.Do(ctx, cmd.Build()), true)
+}
+
 func (c *Compat) XLen(ctx context.Context, stream string) *IntCmd {
 	cmd := c.client.B().Xlen().Key(stream).Build()
 	resp := c.client.Do(ctx, cmd)
@@ -2291,7 +2431,14 @@ func (c *Compat) XRead(ctx context.Context, a XReadArgs) *XStreamSliceCmd {
 		cmd = cmd.Args("BLOCK", strconv.FormatInt(formatMs(a.Block), 10))
 	}
 	cmd = cmd.Args("STREAMS")
-	cmd = cmd.Keys(a.Streams[:len(a.Streams)/2]...).Args(a.Streams[len(a.Streams)/2:]...)
+	if a.ID != "" {
+		cmd = cmd.Keys(a.Streams...)
+		for range a.Streams {
+			cmd = cmd.Args(a.ID)
+		}
+	} else {
+		cmd = cmd.Keys(a.Streams[:len(a.Streams)/2]...).Args(a.Streams[len(a.Streams)/2:]...)
+	}
 	var resp rueidis.RedisResult
 	if a.Block >= 0 {
 		resp = c.client.Do(ctx, cmd.Blocking())
@@ -2368,6 +2515,17 @@ func (c *Compat) XAck(ctx context.Context, stream, group string, ids ...string) 
 	cmd := c.client.B().Xack().Key(stream).Group(group).Id(ids...).Build()
 	resp := c.client.Do(ctx, cmd)
 	return newIntCmd(resp)
+}
+
+// XAckDel runs `XACKDEL stream group [KEEPREF|DELREF|ACKED] IDS numids id [id ...]` (Valkey 9.2+, Redis 8.2+).
+// An empty mode is omitted, so the server default (KEEPREF) applies.
+func (c *Compat) XAckDel(ctx context.Context, stream, group, mode string, ids ...string) *SliceCmd {
+	cmd := c.client.B().Arbitrary("XACKDEL").Keys(stream).Args(group)
+	if mode != "" {
+		cmd = cmd.Args(mode)
+	}
+	cmd = cmd.Args("IDS", strconv.Itoa(len(ids))).Args(ids...)
+	return newSliceCmd(c.client.Do(ctx, cmd.Build()), true)
 }
 
 func (c *Compat) XNack(ctx context.Context, a XNackArgs) *IntCmd {
@@ -3226,7 +3384,7 @@ func (c *Compat) Eval(ctx context.Context, script string, keys []string, args ..
 
 func (c *Compat) EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *Cmd {
 	cmd := c.client.B().Evalsha().Sha1(sha1).Numkeys(int64(len(keys))).Key(keys...).Arg(argsToSlice(args)...).Build()
-	return newCmd(c.client.Do(ctx, cmd))
+	return newEvalShaCmd(c.client.Do(ctx, cmd))
 }
 
 func (c *Compat) EvalRO(ctx context.Context, script string, keys []string, args ...any) *Cmd {
@@ -3236,7 +3394,7 @@ func (c *Compat) EvalRO(ctx context.Context, script string, keys []string, args 
 
 func (c *Compat) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *Cmd {
 	cmd := c.client.B().EvalshaRo().Sha1(sha1).Numkeys(int64(len(keys))).Key(keys...).Arg(argsToSlice(args)...).Build()
-	return newCmd(c.client.Do(ctx, cmd))
+	return newEvalShaCmd(c.client.Do(ctx, cmd))
 }
 
 func (c *Compat) ScriptExists(ctx context.Context, hashes ...string) *BoolSliceCmd {
@@ -5283,20 +5441,20 @@ func (c *Compat) JSONMerge(ctx context.Context, key, path string, value string) 
 }
 
 func (c *Compat) JSONMSetArgs(ctx context.Context, docs []JSONSetArgs) *StatusCmd {
-	_cmd := c.client.B().JsonMset()
+	_cmd := cmds.JsonMsetTripletValue(c.client.B().JsonMset())
 	for _, doc := range docs {
-		_cmd.Key(doc.Key).Path(doc.Path).Value(str(doc.Value))
+		_cmd = _cmd.Key(doc.Key).Path(doc.Path).Value(str(doc.Value))
 	}
-	cmd := (cmds.JsonMsetTripletValue)(_cmd).Build()
+	cmd := _cmd.Build()
 	return newStatusCmd(c.client.Do(ctx, cmd))
 }
 
 func (c *Compat) JSONMSet(ctx context.Context, params ...interface{}) *StatusCmd {
-	_cmd := c.client.B().JsonMset()
+	_cmd := cmds.JsonMsetTripletValue(c.client.B().JsonMset())
 	for i := 0; i < len(params); i += 3 {
-		_cmd.Key(str(params[i])).Path(str(params[i+1])).Value(str(params[i+2]))
+		_cmd = _cmd.Key(str(params[i])).Path(str(params[i+1])).Value(str(params[i+2]))
 	}
-	cmd := (cmds.JsonMsetTripletValue)(_cmd).Build()
+	cmd := _cmd.Build()
 	return newStatusCmd(c.client.Do(ctx, cmd))
 }
 
@@ -6295,7 +6453,7 @@ func (c CacheCompat) EvalRO(ctx context.Context, script string, keys []string, a
 
 func (c CacheCompat) EvalShaRO(ctx context.Context, sha1 string, keys []string, args ...any) *Cmd {
 	cmd := c.client.B().EvalshaRo().Sha1(sha1).Numkeys(int64(len(keys))).Key(keys...).Arg(argsToSlice(args)...).Cache()
-	return newCmd(c.client.DoCache(ctx, cmd, c.ttl))
+	return newEvalShaCmd(c.client.DoCache(ctx, cmd, c.ttl))
 }
 
 func (c CacheCompat) FCallRO(ctx context.Context, function string, keys []string, args ...any) *Cmd {

@@ -38,10 +38,13 @@ type ClientMock interface {
 	ExpectSetNX(key string, value any, expiration time.Duration) *ExpectedBool
 	ExpectSetIFEQ(key string, value any, matchValue any, expiration time.Duration) *ExpectedStatus
 	ExpectSetIFEQGet(key string, value any, matchValue any, expiration time.Duration) *ExpectedString
+	ExpectSetIFNE(key string, value any, matchValue any, expiration time.Duration) *ExpectedStatus
+	ExpectSetIFNEGet(key string, value any, matchValue any, expiration time.Duration) *ExpectedString
 	ExpectGetSet(key string, value any) *ExpectedString
 	ExpectAppend(key, value string) *ExpectedInt
 	ExpectStrLen(key string) *ExpectedInt
 	ExpectDel(keys ...string) *ExpectedInt
+	ExpectDelExArgs(key string, a rueidiscompat.DelExArgs) *ExpectedInt
 	ExpectExists(keys ...string) *ExpectedInt
 	ExpectType(key string) *ExpectedStatus
 	ExpectTTL(key string) *ExpectedDuration
@@ -76,6 +79,8 @@ type ClientMock interface {
 	ExpectSetRange(key string, offset int64, value string) *ExpectedInt
 	ExpectMSetNX(values ...any) *ExpectedBool
 	ExpectIncrByFloat(key string, increment float64) *ExpectedFloat
+	ExpectIncrEXInt(key string, a rueidiscompat.IncrEXIntArgs) *ExpectedIncrEXInt
+	ExpectIncrEXFloat(key string, a rueidiscompat.IncrEXFloatArgs) *ExpectedIncrEXFloat
 	ExpectGetBit(key string, offset int64) *ExpectedInt
 	ExpectSetBit(key string, offset int64, value int) *ExpectedInt
 	ExpectBitCount(key string, bitCount *rueidiscompat.BitCount) *ExpectedInt
@@ -322,6 +327,7 @@ type ClientMock interface {
 	ExpectFunctionLoadReplace(code string) *ExpectedString
 	ExpectFunctionRestore(libDump string) *ExpectedString
 	ExpectXAck(stream, group string, ids ...string) *ExpectedInt
+	ExpectXAckDel(stream, group, mode string, ids ...string) *ExpectedSlice
 	ExpectXAdd(args any) *ExpectedString
 	ExpectXAutoClaim(args any) *ExpectedXAutoClaim
 	ExpectXAutoClaimWithDeleted(args any) *ExpectedXAutoClaimWithDeleted
@@ -329,6 +335,7 @@ type ClientMock interface {
 	ExpectXClaim(args any) *ExpectedXMessageSlice
 	ExpectXClaimJustID(args any) *ExpectedStringSlice
 	ExpectXDel(stream string, ids ...string) *ExpectedInt
+	ExpectXDelEx(stream, mode string, ids ...string) *ExpectedSlice
 	ExpectXGroupCreate(stream, group, start string) *ExpectedStatus
 	ExpectXGroupCreateConsumer(stream, group, consumer string) *ExpectedInt
 	ExpectXGroupCreateMkStream(stream, group, start string) *ExpectedStatus
@@ -879,6 +886,40 @@ func (m *clientMock) ExpectSetIFEQGet(key string, value any, matchValue any, exp
 	return &ExpectedString{exp: e}
 }
 
+func (m *clientMock) ExpectSetIFNE(key string, value any, matchValue any, expiration time.Duration) *ExpectedStatus {
+	cond := m.raw.B().Set().Key(key).Value(str(value)).Ifne(str(matchValue))
+	var cmd rueidis.Completed
+	switch {
+	case expiration == rueidiscompat.KeepTTL:
+		cmd = cond.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = cond.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = cond.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = cond.Build()
+	}
+	e := m.push(match(cmd.Commands()...), defaultStatusResult())
+	return &ExpectedStatus{exp: e}
+}
+
+func (m *clientMock) ExpectSetIFNEGet(key string, value any, matchValue any, expiration time.Duration) *ExpectedString {
+	get := m.raw.B().Set().Key(key).Value(str(value)).Ifne(str(matchValue)).Get()
+	var cmd rueidis.Completed
+	switch {
+	case expiration == rueidiscompat.KeepTTL:
+		cmd = get.Keepttl().Build()
+	case expiration > 0 && usePrecise(expiration):
+		cmd = get.PxMilliseconds(formatMs(expiration)).Build()
+	case expiration > 0:
+		cmd = get.ExSeconds(formatSec(expiration)).Build()
+	default:
+		cmd = get.Build()
+	}
+	e := m.push(match(cmd.Commands()...), mock.Result(mock.RedisNil()))
+	return &ExpectedString{exp: e}
+}
+
 func (m *clientMock) ExpectGetSet(key string, value any) *ExpectedString {
 	e := m.push(match("GETSET", key, str(value)), mock.Result(mock.RedisNil()))
 	return &ExpectedString{exp: e}
@@ -896,6 +937,28 @@ func (m *clientMock) ExpectStrLen(key string) *ExpectedInt {
 
 func (m *clientMock) ExpectDel(keys ...string) *ExpectedInt {
 	e := m.push(delMatcher(keys...), mock.Result(mock.RedisInt64(0)))
+	return &ExpectedInt{exp: e}
+}
+
+func (m *clientMock) ExpectDelExArgs(key string, a rueidiscompat.DelExArgs) *ExpectedInt {
+	cmd := m.raw.B().Arbitrary("DELEX").Keys(key)
+	switch mode := strings.ToUpper(a.Mode); mode {
+	case "IFEQ", "IFNE":
+		if a.MatchValue == nil {
+			panic(fmt.Sprintf("redis: DelExArgs with Mode %s requires non-nil MatchValue", mode))
+		}
+		cmd = cmd.Args(mode, str(a.MatchValue))
+	case "IFDEQ", "IFDNE":
+		cmd = cmd.Args(mode)
+		if a.MatchDigest != 0 {
+			cmd = cmd.Args(fmt.Sprintf("%016x", a.MatchDigest))
+		}
+	case "":
+	default:
+		panic(fmt.Sprintf("invalid mode for DELEX: %s", a.Mode))
+	}
+	built := cmd.Build()
+	e := m.push(match(built.Commands()...), defaultIntResult())
 	return &ExpectedInt{exp: e}
 }
 
@@ -1329,6 +1392,58 @@ func (m *clientMock) ExpectIncrByFloat(key string, increment float64) *ExpectedF
 	cmd := m.raw.B().Incrbyfloat().Key(key).Increment(increment).Build()
 	e := m.push(match(cmd.Commands()...), defaultFloatResult())
 	return &ExpectedFloat{exp: e}
+}
+
+func appendIncrEXTail(cmd cmds.Arbitrary, exp *rueidiscompat.ExpirationOption, enx bool) cmds.Arbitrary {
+	if exp != nil {
+		switch exp.Mode {
+		case rueidiscompat.EX, rueidiscompat.PX, rueidiscompat.EXAT, rueidiscompat.PXAT:
+			cmd = cmd.Args(string(exp.Mode), strconv.FormatInt(exp.Value, 10))
+		case rueidiscompat.PERSIST:
+			cmd = cmd.Args(string(rueidiscompat.PERSIST))
+		}
+	}
+	if enx {
+		cmd = cmd.Args("ENX")
+	}
+	return cmd
+}
+
+func (m *clientMock) ExpectIncrEXInt(key string, a rueidiscompat.IncrEXIntArgs) *ExpectedIncrEXInt {
+	cmd := m.raw.B().Arbitrary("INCREX").Keys(key)
+	if a.HasBy {
+		cmd = cmd.Args("BYINT", strconv.FormatInt(a.By, 10))
+	}
+	if a.HasLBound {
+		cmd = cmd.Args("LBOUND", strconv.FormatInt(a.LBound, 10))
+	}
+	if a.HasUBound {
+		cmd = cmd.Args("UBOUND", strconv.FormatInt(a.UBound, 10))
+	}
+	if a.Saturate {
+		cmd = cmd.Args("SATURATE")
+	}
+	cmd = appendIncrEXTail(cmd, a.Expiration, a.ENX)
+	built := cmd.Build()
+	e := m.push(match(built.Commands()...), mock.Result(mock.RedisArray(mock.RedisInt64(0), mock.RedisInt64(0))))
+	return &ExpectedIncrEXInt{exp: e}
+}
+
+func (m *clientMock) ExpectIncrEXFloat(key string, a rueidiscompat.IncrEXFloatArgs) *ExpectedIncrEXFloat {
+	cmd := m.raw.B().Arbitrary("INCREX").Keys(key).Args("BYFLOAT", strconv.FormatFloat(a.By, 'f', -1, 64))
+	if a.HasLBound {
+		cmd = cmd.Args("LBOUND", strconv.FormatFloat(a.LBound, 'f', -1, 64))
+	}
+	if a.HasUBound {
+		cmd = cmd.Args("UBOUND", strconv.FormatFloat(a.UBound, 'f', -1, 64))
+	}
+	if a.Saturate {
+		cmd = cmd.Args("SATURATE")
+	}
+	cmd = appendIncrEXTail(cmd, a.Expiration, a.ENX)
+	built := cmd.Build()
+	e := m.push(match(built.Commands()...), mock.Result(mock.RedisArray(mock.RedisFloat64(0), mock.RedisFloat64(0))))
+	return &ExpectedIncrEXFloat{exp: e}
 }
 
 func (m *clientMock) ExpectGetBit(key string, offset int64) *ExpectedInt {
@@ -2703,9 +2818,9 @@ func (m *clientMock) ExpectSetArgs(key string, value any, a rueidiscompat.SetArg
 	switch mode := strings.ToUpper(a.Mode); mode {
 	case "XX", "NX":
 		cmdBuilder = cmdBuilder.Args(mode)
-	case "IFEQ":
+	case "IFEQ", "IFNE":
 		if a.MatchValue == nil {
-			panic("redis: SetArgs with Mode IFEQ requires non-nil MatchValue")
+			panic(fmt.Sprintf("redis: SetArgs with Mode %s requires non-nil MatchValue", mode))
 		}
 		cmdBuilder = cmdBuilder.Args(mode, str(a.MatchValue))
 	case "":
@@ -3462,6 +3577,17 @@ func (m *clientMock) ExpectXAck(stream, group string, ids ...string) *ExpectedIn
 	return &ExpectedInt{exp: e}
 }
 
+func (m *clientMock) ExpectXAckDel(stream, group, mode string, ids ...string) *ExpectedSlice {
+	cmd := m.raw.B().Arbitrary("XACKDEL").Keys(stream).Args(group)
+	if mode != "" {
+		cmd = cmd.Args(mode)
+	}
+	cmd = cmd.Args("IDS", strconv.Itoa(len(ids))).Args(ids...)
+	built := cmd.Build()
+	e := m.push(match(built.Commands()...), defaultArrayResult())
+	return &ExpectedSlice{exp: e}
+}
+
 func (m *clientMock) ExpectXAdd(args any) *ExpectedString {
 	a := normalizeXAddArgs(args)
 	cmd := m.raw.B().Arbitrary("XADD").Keys(a.Stream)
@@ -3631,6 +3757,17 @@ func (m *clientMock) ExpectXDel(stream string, ids ...string) *ExpectedInt {
 	return &ExpectedInt{exp: e}
 }
 
+func (m *clientMock) ExpectXDelEx(stream, mode string, ids ...string) *ExpectedSlice {
+	cmd := m.raw.B().Arbitrary("XDELEX").Keys(stream)
+	if mode != "" {
+		cmd = cmd.Args(mode)
+	}
+	cmd = cmd.Args("IDS", strconv.Itoa(len(ids))).Args(ids...)
+	built := cmd.Build()
+	e := m.push(match(built.Commands()...), defaultArrayResult())
+	return &ExpectedSlice{exp: e}
+}
+
 func (m *clientMock) ExpectXGroupCreate(stream, group, start string) *ExpectedStatus {
 	cmd := m.raw.B().XgroupCreate().Key(stream).Group(group).Id(start).Build()
 	e := m.push(match(cmd.Commands()...), defaultStatusResult())
@@ -3740,7 +3877,14 @@ func (m *clientMock) ExpectXRead(args any) *ExpectedXStreamSlice {
 		cmd = cmd.Args("BLOCK", strconv.FormatInt(formatMs(a.Block), 10))
 	}
 	cmd = cmd.Args("STREAMS")
-	cmd = cmd.Keys(a.Streams[:len(a.Streams)/2]...).Args(a.Streams[len(a.Streams)/2:]...)
+	if a.ID != "" {
+		cmd = cmd.Keys(a.Streams...)
+		for range a.Streams {
+			cmd = cmd.Args(a.ID)
+		}
+	} else {
+		cmd = cmd.Keys(a.Streams[:len(a.Streams)/2]...).Args(a.Streams[len(a.Streams)/2:]...)
+	}
 	built := cmd.Build()
 	e := m.push(match(built.Commands()...), defaultArrayResult())
 	return &ExpectedXStreamSlice{exp: e}
