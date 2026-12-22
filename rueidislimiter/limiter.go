@@ -719,7 +719,8 @@ if remaining < 1 then
 end
 
 if remaining < cost then
-  cost = remaining
+  -- Grant only whole tokens, so a partly refilled token is not charged.
+  cost = math.floor(remaining)
   remaining = 0
 else
   remaining = remaining - cost
