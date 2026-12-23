@@ -74,6 +74,59 @@ func TestPExpireAtFarFuture(t *testing.T) {
 	}
 }
 
+func TestTSMAddArguments(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		timestamp any
+		value     any
+		args      []string
+	}{
+		{"integers", 1, 2, []string{"TS.MADD", "{ts}:1", "1", "2", "{ts}:2", "1", "2"}},
+		{"fractional value", 1, 1.25, []string{"TS.MADD", "{ts}:1", "1", "1.25", "{ts}:2", "1", "1.25"}},
+		{"int64 timestamp", int64(1700000000000), 2, []string{"TS.MADD", "{ts}:1", "1700000000000", "2", "{ts}:2", "1700000000000", "2"}},
+		{"server timestamp", "*", 1.25, []string{"TS.MADD", "{ts}:1", "*", "1.25", "{ts}:2", "*", "1.25"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if v := recover(); v != nil {
+					t.Errorf("TSMAdd panicked: %v", v)
+				}
+			}()
+			client := mock.NewClient(gomock.NewController(t), mock.WithSlotCheck())
+			expected := client.B().Get().Key("{ts}:1").Build()
+			client.EXPECT().Do(gomock.Any(), mock.Match(tt.args...)).DoAndReturn(
+				func(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+					if cmd.Slot() != expected.Slot() {
+						t.Errorf("slot = %d, want %d", cmd.Slot(), expected.Slot())
+					}
+					return mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisInt64(1)))
+				},
+			).AnyTimes()
+			got, err := NewAdapter(client).TSMAdd(context.Background(), [][]interface{}{
+				{"{ts}:1", tt.timestamp, tt.value},
+				{"{ts}:2", tt.timestamp, tt.value},
+			}).Result()
+			if err != nil || !reflect.DeepEqual(got, []int64{1, 1}) {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestTSMAddCrossSlot(t *testing.T) {
+	client := mock.NewClient(gomock.NewController(t), mock.WithSlotCheck())
+	client.EXPECT().Do(gomock.Any(), gomock.Any()).Return(mock.Result(mock.RedisArray())).AnyTimes()
+	defer func() {
+		if v := recover(); v != "multi key command with different key slots are not allowed" {
+			t.Errorf("expected cross-slot panic, got %v", v)
+		}
+	}()
+	NewAdapter(client).TSMAdd(context.Background(), [][]interface{}{
+		{"{first}:1", 1, 2},
+		{"{second}:2", 1, 2},
+	})
+}
+
 func TestJSONMSetSlot(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -12183,6 +12236,22 @@ func testAdapterCache(resp3 bool) {
 			Expect(result).To(BeEquivalentTo([]int64{1, 2, 3}))
 		})
 
+		It("should TSMAdd fractional values and server timestamps", Label("timeseries", "tsmadd"), func() {
+			Expect(adapter.TSCreate(ctx, "samples").Err()).NotTo(HaveOccurred())
+			result, err := adapter.TSMAdd(ctx, [][]interface{}{
+				{"samples", int64(1), 1.25},
+				{"samples", "*", 2.5},
+			}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(HaveLen(2))
+			Expect(result[0]).To(Equal(int64(1)))
+			Expect(result[1]).To(BeNumerically(">", 1))
+			sample, err := adapter.TSGet(ctx, "samples").Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sample.Timestamp).To(Equal(result[1]))
+			Expect(sample.Value).To(Equal(2.5))
+		})
+
 		It("should TSMGet and TSMGetWithArgs", Label("timeseries", "tsmget", "tsmgetWithArgs"), func() {
 			opt := &TSOptions{Labels: map[string]string{"Test": "This"}}
 			resultCreate, err := adapter.TSCreateWithArgs(ctx, "a", opt).Result()
@@ -16402,6 +16471,38 @@ func testAdapterSearchRESP2() {
 			Expect(res.Docs[1].ID).To(BeEquivalentTo("property:2"))
 		})
 	})
+
+	Describe("Timeseries commands Resp 2", Label("timeseries"), func() {
+		ctx := context.TODO()
+
+		It("should TSMRange, TSMRevRange and TSMGet", Label("timeseries", "tsmrange", "tsmrevrange", "tsmget"), func() {
+			createOpt := &TSOptions{Labels: map[string]string{"Test": "This", "team": "ny"}}
+			Expect(adapter.TSCreateWithArgs(ctx, "a", createOpt).Err()).NotTo(HaveOccurred())
+			for i := 0; i < 3; i++ {
+				Expect(adapter.TSAdd(ctx, "a", i, float64(i)).Err()).NotTo(HaveOccurred())
+			}
+			samples := []interface{}{[]interface{}{int64(0), "0"}, []interface{}{int64(1), "1"}, []interface{}{int64(2), "2"}}
+
+			result, err := adapter.TSMRange(ctx, 0, 200, []string{"Test=This"}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(BeEquivalentTo(map[string][]interface{}{"a": {[]interface{}{}, samples}}))
+
+			result, err = adapter.TSMRangeWithArgs(ctx, 0, 200, []string{"Test=This"}, &TSMRangeOptions{SelectedLabels: []interface{}{"team"}}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result["a"][0]).To(BeEquivalentTo([]interface{}{[]interface{}{"team", "ny"}}))
+
+			result, err = adapter.TSMRevRange(ctx, 0, 200, []string{"Test=This"}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result["a"][1]).To(BeEquivalentTo([]interface{}{samples[2], samples[1], samples[0]}))
+
+			result, err = adapter.TSMGetWithArgs(ctx, []string{"Test=This"}, &TSMGetOptions{WithLabels: true}).Result()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(HaveLen(1))
+			Expect(result["a"]).To(HaveLen(2))
+			Expect(result["a"][0]).To(ConsistOf([]interface{}{"Test", "This"}, []interface{}{"team", "ny"}))
+			Expect(result["a"][1]).To(BeEquivalentTo(samples[2]))
+		})
+	})
 }
 
 func libCode(libName string) string {
@@ -16499,6 +16600,40 @@ func TestMigrateTimeoutIsInMilliseconds(t *testing.T) {
 			want := []string{"MIGRATE", "127.0.0.1", "6380", "key", "0", tc.want}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("MIGRATE timeout is sent in the wrong unit:\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
+func TestTSCreateWithArgsEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		encoding string
+		want     string
+	}{
+		{encoding: "", want: "COMPRESSED"},
+		{encoding: "COMPRESSED", want: "COMPRESSED"},
+		{encoding: "UNCOMPRESSED", want: "UNCOMPRESSED"},
+	} {
+		t.Run(tc.encoding, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			client := mock.NewClient(ctrl)
+			var got []string
+			client.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+					got = append([]string(nil), cmd.Commands()...)
+					return mock.Result(mock.RedisString("OK"))
+				},
+			)
+
+			adapter := NewAdapter(client)
+			if err := adapter.TSCreateWithArgs(context.Background(), "key", &TSOptions{Encoding: tc.encoding}).Err(); err != nil {
+				t.Fatalf("TSCreateWithArgs: %v", err)
+			}
+			want := []string{"TS.CREATE", "key", "ENCODING", tc.want}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("unexpected command: got %v, want %v", got, want)
 			}
 		})
 	}
