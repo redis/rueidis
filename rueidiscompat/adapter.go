@@ -5152,14 +5152,13 @@ func (c *Compat) TSMRangeWithArgs(ctx context.Context, fromTimestamp int, toTime
 		if options.Empty {
 			cmds.TsMrangeAggregationBuckettimestamp(_cmd).Empty()
 		}
-		cmds.TsMrangeTotimestamp(_cmd).Filter(filterExpr...)
-		if options.GroupByLabel != nil {
-			// FIXME: Wrong API definition: REDUCE
-			cmds.TsMrangeFilter(_cmd).Groupby(str(options.GroupByLabel), "REDUCE", str(options.Reducer))
-		}
 	}
-	cmd := (cmds.TsMrangeFilter)(_cmd).Build()
-	return newMapStringSliceInterfaceCmd(c.client.Do(ctx, cmd))
+	cmd := _cmd.Filter(filterExpr...)
+	if options != nil && options.GroupByLabel != nil {
+		// FIXME: Wrong API definition: REDUCE
+		cmd.Groupby(str(options.GroupByLabel), "REDUCE", str(options.Reducer))
+	}
+	return newMapStringSliceInterfaceCmd(c.client.Do(ctx, cmd.Build()))
 }
 
 // TSMRevRange - Returns a range of samples from multiple time-series keys in reverse order.
@@ -5251,14 +5250,13 @@ func (c *Compat) TSMRevRangeWithArgs(ctx context.Context, fromTimestamp int, toT
 		if options.Empty {
 			cmds.TsMrevrangeAggregationBuckettimestamp(_cmd).Empty()
 		}
-		cmds.TsMrevrangeTotimestamp(_cmd).Filter(filterExpr...)
-		if options.GroupByLabel != nil {
-			// FIXME: Wrong API definition: REDUCE
-			cmds.TsMrevrangeFilter(_cmd).Groupby(str(options.GroupByLabel), "REDUCE", str(options.Reducer))
-		}
 	}
-	cmd := (cmds.TsMrevrangeFilter)(_cmd).Build()
-	return newMapStringSliceInterfaceCmd(c.client.Do(ctx, cmd))
+	cmd := _cmd.Filter(filterExpr...)
+	if options != nil && options.GroupByLabel != nil {
+		// FIXME: Wrong API definition: REDUCE
+		cmd.Groupby(str(options.GroupByLabel), "REDUCE", str(options.Reducer))
+	}
+	return newMapStringSliceInterfaceCmd(c.client.Do(ctx, cmd.Build()))
 }
 
 // TSMGet - Returns the last sample of multiple time-series keys.
