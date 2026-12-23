@@ -74,18 +74,7 @@ type mux struct {
 
 func makeMux(dst string, option *ClientOption, dialFn dialFn) *mux {
 	dead := deadFn()
-	timeout := option.Dialer.Timeout
-	if timeout <= 0 {
-		timeout = DefaultDialTimeout
-	}
 	connFn := func(ctx context.Context) (net.Conn, error) {
-		// The dial of a multiplexed connection is detached from its callers, so a
-		// custom DialCtxFn that only watches its context needs a deadline here.
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-			defer cancel()
-		}
 		return dialFn(ctx, dst, option)
 	}
 	wireFn := func(pipeFn pipeFn) func(context.Context) wire {
