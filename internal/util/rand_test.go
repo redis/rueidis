@@ -22,6 +22,25 @@ func TestFastRand(t *testing.T) {
 	}
 }
 
+func TestFastRand64(t *testing.T) {
+	const big int64 = 1 << 40
+	var seenLarge bool
+	for i := 0; i < 100; i++ {
+		for _, n := range []int64{10, 3_000_000_000, big} {
+			res := FastRand64(n)
+			if res < 0 || res >= n {
+				t.Fatalf("Expected result between 0 and %d, got %d", n-1, res)
+			}
+			if n == big && res > 1<<31-1 {
+				seenLarge = true
+			}
+		}
+	}
+	if !seenLarge {
+		t.Fatalf("Expected FastRand64(%d) to produce a value above int32 max", big)
+	}
+}
+
 func TestRandomBytes(t *testing.T) {
 	val := RandomBytes()
 	if len(val) != 24 {

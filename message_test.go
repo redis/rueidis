@@ -1732,6 +1732,37 @@ func TestRedisMessage(t *testing.T) {
 		}
 	})
 
+	t.Run("Integer map keys", func(t *testing.T) {
+		// The histogram_usec map in a LATENCY HISTOGRAM reply has integer keys.
+		histogram := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, {typ: ':', intlen: 2},
+			{typ: ':', intlen: 4}, {typ: ':', intlen: 27},
+			{typ: ':', intlen: 8}, {typ: ':', intlen: 32},
+		})
+
+		if val, err := histogram.ToAny(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]any{"1": int64(2), "4": int64(27), "8": int64(32)}, val) {
+			t.Fatalf("unexpected ToAny value: %v", val)
+		}
+
+		if val, err := histogram.AsIntMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]int64{"1": 2, "4": 27, "8": 32}, val) {
+			t.Fatalf("unexpected AsIntMap value: %v", val)
+		}
+
+		names := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, strmsg('+', "one"),
+			{typ: ':', intlen: -2}, strmsg('+', "minus two"),
+		})
+		if val, err := names.AsStrMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]string{"1": "one", "-2": "minus two"}, val) {
+			t.Fatalf("unexpected AsStrMap value: %v", val)
+		}
+	})
+
 	t.Run("AsXRangeEntry - no range id", func(t *testing.T) {
 		if _, err := (&RedisMessage{typ: '_'}).AsXRangeEntry(); err == nil {
 			t.Fatal("AsXRangeEntry did not fail as expected")

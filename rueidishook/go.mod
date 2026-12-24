@@ -8,8 +8,8 @@ replace (
 )
 
 require (
-	github.com/redis/rueidis v1.0.80
-	github.com/redis/rueidis/mock v1.0.80
+	github.com/redis/rueidis v1.0.81
+	github.com/redis/rueidis/mock v1.0.81
 	go.uber.org/mock v0.6.0
 )
 

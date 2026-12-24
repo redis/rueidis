@@ -176,7 +176,14 @@ func (m *mux) _pipe(ctx context.Context, i uint16) (w wire, err error) {
 	if w = m.muxwires[i].wire.Load().(wire); w == m.init {
 		if w = m.wireFn(ctx); w != m.dead {
 			m.setCloseHookOnWire(i, w)
-			m.muxwires[i].wire.Store(w)
+			// Close can replace the slot with m.dead while wireFn is dialing. Store only
+			// if the slot still waits for a wire, otherwise the new connection would be
+			// installed after Close has already walked the slots, and it would never be
+			// closed: the client would keep serving requests over it.
+			if !m.muxwires[i].wire.CompareAndSwap(m.init, w) {
+				w.Close()
+				w = m.muxwires[i].wire.Load().(wire)
+			}
 		} else {
 			if err = w.Error(); err != ErrClosing {
 				m.clhks.Load().(func(error))(err)
@@ -323,7 +330,7 @@ func (m *mux) blockingMulti(pool *pool, ctx context.Context, cmd []Completed) (r
 func (m *mux) pipeline(ctx context.Context, cmd Completed) (resp RedisResult) {
 	slot := slotfn(len(m.muxwires), cmd.Slot(), cmd.NoReply())
 	wire := m.pipe(ctx, slot)
-	if resp = wire.Do(ctx, cmd); isBroken(resp.NonRedisError(), wire) {
+	if resp = wire.Do(ctx, cmd); m.isBroken(resp.NonRedisError(), wire) {
 		m.muxwires[slot].wire.CompareAndSwap(wire, m.init)
 	}
 	return resp
@@ -334,7 +341,7 @@ func (m *mux) pipelineMulti(ctx context.Context, cmd []Completed) (resp *redisre
 	wire := m.pipe(ctx, slot)
 	resp = wire.DoMulti(ctx, cmd...)
 	for _, r := range resp.s {
-		if isBroken(r.NonRedisError(), wire) {
+		if m.isBroken(r.NonRedisError(), wire) {
 			m.muxwires[slot].wire.CompareAndSwap(wire, m.init)
 			return resp
 		}
@@ -346,7 +353,7 @@ func (m *mux) DoCache(ctx context.Context, cmd Cacheable, ttl time.Duration) Red
 	slot := cmd.Slot() & uint16(len(m.muxwires)-1)
 	wire := m.pipe(ctx, slot)
 	resp := wire.DoCache(ctx, cmd, ttl)
-	if isBroken(resp.NonRedisError(), wire) {
+	if m.isBroken(resp.NonRedisError(), wire) {
 		m.muxwires[slot].wire.CompareAndSwap(wire, m.init)
 	}
 	return resp
@@ -405,7 +412,7 @@ func (m *mux) doMultiCache(ctx context.Context, slot uint16, multi []CacheableTT
 	wire := m.pipe(ctx, slot)
 	resps = wire.DoMultiCache(ctx, multi...)
 	for _, r := range resps.s {
-		if isBroken(r.NonRedisError(), wire) {
+		if m.isBroken(r.NonRedisError(), wire) {
 			m.muxwires[slot].wire.CompareAndSwap(wire, m.init)
 			return resps
 		}
@@ -417,7 +424,7 @@ func (m *mux) Receive(ctx context.Context, subscribe Completed, fn func(message 
 	slot := slotfn(len(m.muxwires), subscribe.Slot(), subscribe.NoReply())
 	wire := m.pipe(ctx, slot)
 	err := wire.Receive(ctx, subscribe, fn)
-	if isBroken(err, wire) {
+	if m.isBroken(err, wire) {
 		m.muxwires[slot].wire.CompareAndSwap(wire, m.init)
 	}
 	return err
@@ -451,8 +458,8 @@ func (m *mux) Addr() string {
 	return m.dst
 }
 
-func isBroken(err error, w wire) bool {
-	return err != nil && err != ErrClosing && w.Error() != nil
+func (m *mux) isBroken(err error, w wire) bool {
+	return err != nil && err != ErrClosing && w != m.dead && w.Error() != nil
 }
 
 func slotfn(n int, ks uint16, noreply bool) uint16 {

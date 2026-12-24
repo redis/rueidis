@@ -1284,7 +1284,7 @@ func (m *RedisMessage) AsStrMap() (map[string]string, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			r[k.string()] = v.string()
+			r[k.mapKey()] = v.string()
 		}
 		return r, nil
 	}
@@ -1304,13 +1304,13 @@ func (m *RedisMessage) AsIntMap() (map[string]int64, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			if k.typ == typeBlobString || k.typ == typeSimpleString {
+			if k.typ == typeBlobString || k.typ == typeSimpleString || k.typ == typeInteger {
 				if len(v.string()) != 0 {
-					if r[k.string()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
+					if r[k.mapKey()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
 						return nil, err
 					}
 				} else if v.typ == typeInteger || v.typ == typeNull {
-					r[k.string()] = v.intlen
+					r[k.mapKey()] = v.intlen
 				}
 			}
 		}
@@ -1563,10 +1563,11 @@ func (m *RedisMessage) ToAny() (any, error) {
 	case typeMap:
 		vs := make(map[string]any, len(m.values())/2)
 		for i := 0; i < len(m.values()); i += 2 {
+			k := m.values()[i].mapKey()
 			if v, err := m.values()[i+1].ToAny(); err != nil && !IsRedisNil(err) {
-				vs[m.values()[i].string()] = err
+				vs[k] = err
 			} else {
-				vs[m.values()[i].string()] = v
+				vs[k] = v
 			}
 		}
 		return vs, nil
@@ -1640,6 +1641,15 @@ func (m *RedisMessage) setExpireAt(pttl int64) {
 	m.ttl[4] = byte(pttl >> 32)
 	m.ttl[5] = byte(pttl >> 40)
 	m.ttl[6] = byte(pttl >> 48)
+}
+
+// mapKey returns the key of a map entry as a string. Integer keys, such as the
+// buckets in a LATENCY HISTOGRAM reply, are formatted in base 10.
+func (m *RedisMessage) mapKey() string {
+	if m.typ == typeInteger {
+		return strconv.FormatInt(m.intlen, 10)
+	}
+	return m.string()
 }
 
 func toMap(values []RedisMessage) (map[string]RedisMessage, error) {

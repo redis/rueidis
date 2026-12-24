@@ -2139,12 +2139,122 @@ func TestPanicOnProtocolBug(t *testing.T) {
 	}()
 
 	defer func() {
-		if v := recover(); v != protocolbug {
-			t.Fatalf("should panic on protocolbug")
+		const want = "protocol bug, message handled out of order: got simple string of 11 bytes with no command waiting"
+		if err, ok := recover().(error); !ok || !errors.Is(err, ErrProtocolBug) || err.Error() != want {
+			t.Fatalf("should panic on protocolbug, got %v", err)
 		}
 	}()
 
 	p._backgroundRead()
+}
+
+func isProtocolBug(v any) bool {
+	err, ok := v.(error)
+	return ok && errors.Is(err, ErrProtocolBug)
+}
+
+func setNoProtocolBugPanic(t *testing.T) {
+	old := noProtocolBugPanicFromEnv
+	noProtocolBugPanicFromEnv = true
+	t.Cleanup(func() { noProtocolBugPanicFromEnv = old })
+}
+
+func TestNoPanicOnProtocolBug(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	setNoProtocolBugPanic(t)
+
+	p, mock, _, _ := setup(t, ClientOption{})
+	p.background()
+
+	go func() {
+		mock.Expect("GET", "a").ReplyString("1").ReplyString("unexpected")
+	}()
+	if v, err := p.Do(context.Background(), cmds.NewCompleted([]string{"GET", "a"})).ToString(); err != nil || v != "1" {
+		t.Fatalf("unexpected result %v %v", v, err)
+	}
+	waitPipeClosed(t, p)
+	if err := p.Error(); !errors.Is(err, ErrProtocolBug) {
+		t.Fatalf("unexpected pipe error %v", err)
+	}
+	if err := p.Do(context.Background(), cmds.NewCompleted([]string{"GET", "a"})).Error(); !errors.Is(err, ErrProtocolBug) {
+		t.Fatalf("unexpected result error %v", err)
+	}
+}
+
+func TestNoPanicOnProtocolBugFailsWaitingCommand(t *testing.T) {
+	setNoProtocolBugPanic(t)
+
+	for _, c := range []struct {
+		name    string
+		cmds    []cmds.Completed
+		replies []RedisMessage
+		want    string
+	}{
+		{
+			name: "push while waiting for a reply",
+			cmds: []cmds.Completed{cmds.NewCompleted([]string{"GET", "a"})},
+			replies: []RedisMessage{slicemsg('>', []RedisMessage{
+				strmsg('+', "subscribe"),
+				strmsg('+', "ch1"),
+				{typ: ':', intlen: 1},
+			})},
+			want: `got push "subscribe" of 3 elements while waiting for GET`,
+		},
+		{
+			name:    "missing unsubscribe reply",
+			cmds:    []cmds.Completed{cmds.NewBuilder(cmds.NoSlot).Sunsubscribe().Channel("ch1").Build(), cmds.PingCmd},
+			replies: []RedisMessage{strmsg('-', "MOVED 1 127.0.0.1:6379"), strmsg('-', "MOVED 1 127.0.0.1:6379")},
+			want:    `got simple error MOVED while waiting for PING`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			defer ShouldNotLeak(SetupLeakDetection())
+			p, mock, _, _ := setup(t, ClientOption{})
+			atomic.StoreInt32(&p.state, 1)
+
+			var chs []chan RedisResult
+			for _, cmd := range c.cmds {
+				ch, _ := p.queue.PutOne(context.Background(), cmd)
+				p.queue.NextWriteCmd()
+				chs = append(chs, ch)
+			}
+			go func() {
+				mock.Expect().Reply(c.replies...)
+			}()
+			result := make(chan error, 1)
+			go func() {
+				for _, ch := range chs[:len(chs)-1] {
+					<-ch
+				}
+				result <- (<-chs[len(chs)-1]).Error()
+			}()
+
+			want := "protocol bug, message handled out of order: " + c.want
+			if err := p._backgroundRead(); !errors.Is(err, ErrProtocolBug) || err.Error() != want {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if err := <-result; !errors.Is(err, ErrProtocolBug) {
+				t.Fatalf("unexpected result error %v", err)
+			}
+		})
+	}
+}
+
+func TestDescribeReply(t *testing.T) {
+	for _, c := range []struct {
+		msg  RedisMessage
+		want string
+	}{
+		{strmsg('-', "READONLY You can't write against a read only replica."), "simple error READONLY"},
+		{strmsg('-', "user:alice@example.com not found"), "simple error of 32 bytes"},
+		{strmsg('$', "secret"), "blob string of 6 bytes"},
+		{slicemsg('*', []RedisMessage{strmsg('+', "secret"), strmsg('+', "secret")}), "array of 2 elements"},
+		{RedisMessage{typ: '?'}, `type '?'`},
+	} {
+		if got := describeReply(&c.msg); got != c.want {
+			t.Errorf("describeReply(%v) = %q, want %q", c.msg, got, c.want)
+		}
+	}
 }
 
 // waitPipeClosed fails the test instead of hanging when the background worker never finishes.
@@ -4751,7 +4861,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub missing unsubReply", func(t *testing.T) {
 		shouldPanic := func(push cmds.Completed) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
@@ -4781,7 +4891,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub missing unsubReply more", func(t *testing.T) {
 		shouldPanic := func(push cmds.Completed) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
@@ -5074,7 +5184,7 @@ func TestPubSub(t *testing.T) {
 
 	t.Run("PubSub Unexpected Subscribe", func(t *testing.T) {
 		shouldPanic := func(push string) (pass bool) {
-			defer func() { pass = recover() == protocolbug }()
+			defer func() { pass = isProtocolBug(recover()) }()
 
 			p, mock, _, _ := setup(t, ClientOption{})
 			atomic.StoreInt32(&p.state, 1)
