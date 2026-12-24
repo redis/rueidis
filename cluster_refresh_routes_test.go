@@ -29,7 +29,7 @@ func TestRefreshAmbiguousShardsUsesSlots(t *testing.T) {
 				}
 				return slotsResp
 			}}
-			r := getClusterSlots(conn, time.Second, false)
+			r := getClusterSlots(conn, time.Second, false).resolveAmbiguous(time.Second)
 			if r.useShards == tc.fallback {
 				t.Fatalf("wrong reply format: useShards=%v", r.useShards)
 			}
@@ -95,5 +95,30 @@ func TestRefreshInitiatorHonorsDeadline(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("refresh initiator ignored its deadline")
+	}
+}
+
+func TestRefreshAmbiguousBatchAddsOneSlotsRequest(t *testing.T) {
+	ambiguous := NewResult(slicemsg(typeArray, []RedisMessage{testShard([][2]int64{{0, 16383}}, testShardNode{endpoint: "old", role: "master", health: "online", port: 7000}, testShardNode{endpoint: "new", role: "master", health: "online", port: 7001})}), nil)
+	var slots atomic.Int32
+	opt := &ClientOption{InitAddress: []string{"a:0", "b:0", "c:0", "d:0"}, ConnWriteTimeout: time.Second}
+	makeConn := func(dst string, _ *ClientOption) conn {
+		return &mockConn{AddrFn: func() string { return dst }, VersionFn: func() int { return 8 }, DoFn: func(cmd Completed) RedisResult {
+			if cmd.Commands()[1] == "SHARDS" {
+				return ambiguous
+			}
+			slots.Add(1)
+			return slotsResp
+		}}
+	}
+	c := &clusterClient{opt: opt, connFn: makeConn, conns: make(map[string]connrole)}
+	for _, addr := range opt.InitAddress {
+		c.conns[addr] = connrole{conn: makeConn(addr, opt)}
+	}
+	if err := c._refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if n := slots.Load(); n != 1 {
+		t.Fatalf("sent %d SLOTS fallback requests, want one for the selected reply", n)
 	}
 }

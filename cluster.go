@@ -213,6 +213,7 @@ type clusterslots struct {
 	addr      string
 	reply     RedisResult
 	useShards bool
+	source    conn
 }
 
 func (s clusterslots) parse(tls bool) (map[string]group, []group) {
@@ -238,19 +239,31 @@ func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clustersl
 	if !useShards {
 		return clusterslots{reply: c.Do(ctx, cmds.SlotCmd), addr: c.Addr()}
 	}
-	reply := c.Do(ctx, cmds.ShardsCmd)
-	if reply.Error() == nil && ambiguousShards(reply.val) {
-		// SHARDS can list both the old and promoted primaries before demotion
-		// propagates. SLOTS on this same node already identifies the owner.
-		return clusterslots{reply: c.Do(ctx, cmds.SlotCmd), addr: c.Addr()}
+	return clusterslots{reply: c.Do(ctx, cmds.ShardsCmd), addr: c.Addr(), useShards: true, source: c}
+}
+
+// Only the selected SHARDS reply needs a fallback, so a batch adds at most one request.
+func (s clusterslots) resolveAmbiguous(timeout time.Duration) clusterslots {
+	if !s.useShards || s.reply.Error() != nil || !ambiguousShards(s.reply.val) {
+		return s
 	}
-	return clusterslots{reply: reply, addr: c.Addr(), useShards: true}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return clusterslots{reply: s.source.Do(ctx, cmds.SlotCmd), addr: s.addr}
 }
 
 func (c *clusterClient) _refresh() (err error) {
 	batchDelay := c.clusterRefreshBatchDelay()
 	result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
 	if err != nil {
+		return err
+	}
+	result = result.resolveAmbiguous(c.opt.ConnWriteTimeout)
+	if err := result.reply.Error(); err != nil {
 		return err
 	}
 	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
