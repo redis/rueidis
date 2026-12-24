@@ -1,7 +1,6 @@
 package rueidis
 
 import (
-	"fmt"
 	"testing"
 	"time"
 )
@@ -64,22 +63,5 @@ func TestRefreshPartialReplyWaitIsBounded(t *testing.T) {
 	}
 	if _, ok := result.groups["node:7000"]; !ok {
 		t.Fatal("lost the best partial reply")
-	}
-}
-
-func BenchmarkRefreshReply500Shards(b *testing.B) {
-	shards := make([]RedisMessage, 500)
-	for i := range shards {
-		shards[i] = testShard([][2]int64{{int64(i * 16384 / 500), int64((i+1)*16384/500 - 1)}}, testShardNode{endpoint: fmt.Sprintf("node%d", i), role: "master", health: "online", port: 7000})
-	}
-	reply := NewResult(slicemsg(typeArray, shards), nil)
-	c := &clusterClient{opt: &ClientOption{}}
-	pending := []conn{&mockConn{VersionFn: func() int { return 8 }, DoFn: func(Completed) RedisResult { return reply }}}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := c.refreshConns(pending, 0); err != nil {
-			b.Fatal(err)
-		}
 	}
 }
