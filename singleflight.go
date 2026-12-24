@@ -10,10 +10,12 @@ import (
 // before ch is closed, so any goroutine that observed the close may read err
 // without further synchronization.
 type flight struct {
-	err error
-	ch  chan struct{}
-	now chan struct{} // closes when a delayed run should start immediately
-	cut bool          // guarded by call.mu
+	err       error
+	ch        chan struct{}
+	now       chan struct{} // closes when a delayed run should start immediately
+	cut       bool          // guarded by call.mu
+	notBefore time.Time     // guarded by call.mu
+	started   bool          // guarded by call.mu
 }
 
 type call struct {
@@ -34,7 +36,7 @@ type call struct {
 // unresolved. clusterClient.pick reported the same failure as ErrNoSlot rather
 // than the refresh error behind it.
 func (c *call) Do(ctx context.Context, fn func() error) error {
-	return c.join(ctx, fn, false)
+	return c.join(ctx, fn, false, 0)
 }
 
 // DoNow joins or starts a background run, ending a pending DelayDo delay immediately.
@@ -43,26 +45,33 @@ func (c *call) DoNow(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.join(ctx, fn, true)
+	return c.join(ctx, fn, true, 0)
 }
 
-func (c *call) join(ctx context.Context, fn func() error, now bool) error {
+// DoNowInterval bounds successive refresh rounds while sharing concurrent callers.
+func (c *call) DoNowInterval(ctx context.Context, fn func() error, interval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.join(ctx, fn, true, interval)
+}
+func (c *call) join(ctx context.Context, fn func() error, now bool, interval time.Duration) error {
 	c.mu.Lock()
 	c.cn++
 	fl := c.fl
 	if fl == nil {
-		fl = &flight{ch: make(chan struct{})}
+		fl = &flight{ch: make(chan struct{}), notBefore: c.ts.Add(interval)}
 		c.fl = fl
 		c.mu.Unlock()
-		if !now {
-			return c.do(fl, fn)
-		}
 		// The caller starting a foreground refresh must be able to cancel its
 		// wait too. The shared work continues for any other callers.
 		go c.do(fl, fn)
 	} else {
 		// Capture and wake the same flight under the lock. Calling Do after waking
 		// could start a second run if the first finished before Do acquired the lock.
+		if now && !fl.started && interval > 0 {
+			fl.notBefore = c.ts.Add(interval)
+		}
 		if now && fl.now != nil && !fl.cut {
 			fl.cut = true
 			close(fl.now)
@@ -104,6 +113,13 @@ func (c *call) DelayDo(delay time.Duration, fn func() error) {
 }
 
 func (c *call) do(fl *flight, fn func() error) error {
+	c.mu.Lock()
+	fl.started = true
+	delay := time.Until(fl.notBefore)
+	c.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	fl.err = fn()
 	c.mu.Lock()
 	c.fl = nil

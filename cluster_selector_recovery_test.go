@@ -111,7 +111,7 @@ func TestClusterClientMovedUnknownEndpointReadSelectorRecovery(t *testing.T) {
 							t.Fatalf("healthy selected route did not recover: %v", err)
 						}
 					}
-					if n := oldCalls.Load(); n != int64(count) {
+					if n := oldCalls.Load(); policy != "stale" && n != int64(count) {
 						t.Fatalf("sent %d commands to A, want only the initial %d", n, count)
 					}
 					if policy == "stale" {

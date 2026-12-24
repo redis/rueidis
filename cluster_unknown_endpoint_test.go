@@ -287,8 +287,8 @@ func TestClusterClientMovedUnknownEndpointChain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := intermediateCalls.Load(); n != 1 {
-				t.Fatalf("sent %d commands to the intermediate owner, want 1; its MOVED must wait for another owner", n)
+			if n := intermediateCalls.Load(); n != 2 {
+				t.Fatalf("sent %d commands to the intermediate owner, want one per refreshed round", n)
 			}
 		})
 	}
@@ -538,13 +538,11 @@ func TestClusterClientMovedUnknownEndpointPreservesOtherReplies(t *testing.T) {
 			if err := results[1].Error(); err != context.DeadlineExceeded {
 				t.Fatalf("unknown owner: want deadline error, got %v", err)
 			}
-			if re, ok := IsRedisErr(results[2].Error()); !ok {
-				t.Fatalf("lost other redirect: %v", results[2].Error())
-			} else if addr, moved := re.IsMoved(); !moved || addr != "127.0.4.1:0" {
-				t.Fatalf("changed other redirect: %v", re)
+			if err := results[2].Error(); err != nil {
+				t.Fatalf("ordinary redirect was not followed: %v", err)
 			}
-			if n := resends.Load(); n != 0 {
-				t.Fatalf("resent other redirected commands %d times after the wait failed", n)
+			if n := resends.Load(); n != 1 {
+				t.Fatalf("ordinary redirected commands resent %d times, want 1", n)
 			}
 		})
 	}

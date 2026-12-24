@@ -1,0 +1,305 @@
+package rueidis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func reviewMovedClient(t *testing.T, opt ClientOption, topology func() RedisResult, reply func(string, Completed) RedisResult) *clusterClient {
+	t.Helper()
+	opt.InitAddress = []string{":0"}
+	opt.ClusterOption.PreferInitAddressRefresh = true
+	c, err := newClusterClient(&opt, func(dst string, _ *ClientOption) conn {
+		run := func(cmd Completed) RedisResult {
+			if strings.Join(cmd.Commands(), " ") == "CLUSTER SLOTS" {
+				return topology()
+			}
+			return reply(dst, cmd)
+		}
+		return &mockConn{AddrFn: func() string { return dst }, DoFn: run, DoCacheFn: func(cmd Cacheable, _ time.Duration) RedisResult { return run(Completed(cmd)) }, DoMultiFn: func(commands ...Completed) *redisresults {
+			out := make([]RedisResult, len(commands))
+			for i, cmd := range commands {
+				out[i] = run(cmd)
+			}
+			return &redisresults{s: out}
+		}, DoMultiCacheFn: func(commands ...CacheableTTL) *redisresults {
+			out := make([]RedisResult, len(commands))
+			for i, cmd := range commands {
+				out[i] = run(Completed(cmd.Cmd))
+			}
+			return &redisresults{s: out}
+		}, ReceiveFn: func(_ context.Context, cmd Completed, _ func(PubSubMessage)) error { return run(cmd).Error() }}
+	}, newRetryer(defaultRetryDelayFn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func TestMovedReviewSameOwnerAfterFailback(t *testing.T) {
+	for name, run := range unknownEndpointOperations() {
+		t.Run(name, func(t *testing.T) {
+			var refreshed atomic.Bool
+			var queries atomic.Int32
+			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+				if queries.Add(1) > 1 {
+					refreshed.Store(true)
+				}
+				return slotsResp
+			}, func(string, Completed) RedisResult {
+				if !refreshed.Load() {
+					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+				}
+				return NewResult(strmsg('+', "OK"), nil)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			for _, err := range run(ctx, c) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestMovedReviewReplicaOnlyWrite(t *testing.T) {
+	c := reviewMovedClient(t, ClientOption{ReplicaOnly: true}, func() RedisResult { return slotsResp }, func(dst string, _ Completed) RedisResult {
+		if dst != "127.0.0.1:0" {
+			return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+		}
+		return NewResult(strmsg('+', "OK"), nil)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Do(ctx, c.B().Set().Key("a").Value("v").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMovedReviewSingleReadUsesKnownReplica(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprint(cached), func(t *testing.T) {
+			var queries atomic.Int32
+			replicaOnly := NewResult(slicemsg(typeArray, []RedisMessage{testShard([][2]int64{{0, 16383}}, testShardNode{endpoint: "127.0.0.1", role: "master", health: "fail", port: 0}, testShardNode{endpoint: "127.0.1.1", role: "replica", health: "online", port: 1})}), nil)
+			c := reviewMovedClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult { queries.Add(1); return slotsResp }, func(dst string, _ Completed) RedisResult { return NewResult(strmsg('+', dst), nil) })
+			// The first replica redirects; the refresh publishes a readable replica but no writable primary.
+			first := c._pick(15495, true).(*mockConn)
+			first.DoFn = func(Completed) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) }
+			first.DoCacheFn = func(Cacheable, time.Duration) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) }
+			seed := c.conns[":0"].conn.(*mockConn)
+			seed.VersionFn = func() int { return 8 }
+			seed.DoFn = func(Completed) RedisResult { return replicaOnly }
+			// Reuse the same replica connection, which is allowed after refreshing.
+			first.DoFn = func(cmd Completed) RedisResult {
+				if queries.Add(1) == 2 {
+					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+				}
+				return NewResult(strmsg('+', "read"), nil)
+			}
+			first.DoCacheFn = func(cmd Cacheable, _ time.Duration) RedisResult { return first.DoFn(Completed(cmd)) }
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var err error
+			if cached {
+				err = c.DoCache(ctx, c.B().Get().Key("a").Cache(), time.Second).Error()
+			} else {
+				err = c.Do(ctx, c.B().Get().Key("a").Build()).Error()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestMovedReviewArbitraryUsesRedirectSlot(t *testing.T) {
+	var queries, sends atomic.Int32
+	c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+		if queries.Add(1) == 1 {
+			return slotsResp
+		}
+		return slotsMultiResp
+	}, func(dst string, _ Completed) RedisResult {
+		sends.Add(1)
+		if dst == "127.0.2.1:0" {
+			return NewResult(strmsg('+', "OK"), nil)
+		}
+		return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.Do(ctx, c.B().Arbitrary("GET").Args("a").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	if n := sends.Load(); n != 2 {
+		t.Fatalf("sent %d commands, want initial plus resolved retry", n)
+	}
+}
+
+func TestMovedReviewRefreshRateAcrossCalls(t *testing.T) {
+	var queries, sends atomic.Int32
+	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult {
+		sends.Add(1)
+		return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+	})
+	before := queries.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Do(ctx, c.B().Get().Key("a").Build()).Error(); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := queries.Load() - before; n > 4 {
+		t.Fatalf("%d refreshes in 350ms", n)
+	}
+	if n := sends.Load(); n > 500 {
+		t.Fatalf("busy retries: %d sends", n)
+	}
+}
+
+func TestMovedReviewTransactionAndFollowingRead(t *testing.T) {
+	var queries atomic.Int32
+	c := reviewMovedClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult {
+		if queries.Add(1) == 1 {
+			return slotsResp
+		}
+		return slotsMultiResp
+	}, func(dst string, cmd Completed) RedisResult {
+		if dst == "127.0.0.1:0" {
+			switch cmd.Commands()[0] {
+			case "MULTI":
+				return NewResult(strmsg('+', "OK"), nil)
+			case "EXEC":
+				return NewResult(strmsg('-', "EXECABORT discarded"), nil)
+			default:
+				return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+			}
+		}
+		if dst == "127.0.3.1:0" {
+			return NewResult(strmsg('+', "stale"), nil)
+		}
+		return NewResult(strmsg('+', "new"), nil)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results := c.DoMulti(ctx, c.B().Multi().Build(), c.B().Set().Key("a").Value("new").Build(), c.B().Exec().Build(), c.B().Get().Key("a").Build())
+	if value, err := results[3].ToString(); err != nil || value != "new" {
+		t.Fatalf("following read=%q %v", value, err)
+	}
+}
+
+func TestMovedReviewTransactionTimeout(t *testing.T) {
+	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { return slotsResp }, func(_ string, cmd Completed) RedisResult {
+		switch cmd.Commands()[0] {
+		case "MULTI":
+			return NewResult(strmsg('+', "OK"), nil)
+		case "EXEC":
+			return NewResult(strmsg('-', "EXECABORT discarded"), nil)
+		default:
+			return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	results := c.DoMulti(ctx, c.B().Multi().Build(), c.B().Set().Key("a").Value("v").Build(), c.B().Exec().Build())
+	for i, result := range results {
+		if !errors.Is(result.Error(), context.DeadlineExceeded) {
+			t.Fatalf("transaction result %d: %v", i, result.Error())
+		}
+	}
+}
+
+func TestMovedReviewMixedRedirectWriteOrder(t *testing.T) {
+	var queries atomic.Int32
+	var order []string
+	c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+		if queries.Add(1) == 1 {
+			return slotsResp
+		}
+		return slotsMultiResp
+	}, func(dst string, cmd Completed) RedisResult {
+		if dst == "127.0.0.1:0" {
+			addr := "?:6379"
+			if cmd.Commands()[2] == "second" {
+				addr = "127.0.2.1:0"
+			}
+			return NewResult(strmsg('-', "MOVED 15495 "+addr), nil)
+		}
+		order = append(order, cmd.Commands()[2])
+		return NewResult(strmsg('+', "OK"), nil)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, r := range c.DoMulti(ctx, c.B().Set().Key("a").Value("first").Build(), c.B().Set().Key("a").Value("second").Build()) {
+		if r.Error() != nil {
+			t.Fatal(r.Error())
+		}
+	}
+	if strings.Join(order, ",") != "first,second" {
+		t.Fatalf("write order=%v", order)
+	}
+}
+
+func TestMovedReviewCanceledBatchStillRefreshes(t *testing.T) {
+	var queries atomic.Int32
+	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) })
+
+	before := queries.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.DoMulti(ctx, c.B().Get().Key("a").Build())
+	deadline := time.Now().Add(2 * time.Second)
+	for queries.Load() == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if queries.Load() == before {
+		t.Fatal("no refresh scheduled after canceled batch")
+	}
+}
+
+func TestMovedReviewOrdinaryRedirectSurvivesRefreshError(t *testing.T) {
+	for _, kind := range []string{"MOVED", "ASK"} {
+		t.Run(kind, func(t *testing.T) {
+			var queries atomic.Int32
+			failed := errors.New("topology unavailable")
+			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+				if queries.Add(1) == 1 {
+					return slotsResp
+				}
+				return NewResult(RedisMessage{}, failed)
+			}, func(dst string, cmd Completed) RedisResult {
+				if dst == "127.0.0.1:0" {
+					if cmd.Commands()[1] == "a" {
+						return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+					}
+					return NewResult(strmsg('-', kind+" 5061 127.0.4.1:0"), nil)
+				}
+				return NewResult(strmsg('+', "OK"), nil)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			results := c.DoMulti(ctx, c.B().Get().Key("a").Build(), c.B().Get().Key("bar").Build())
+			if !errors.Is(results[0].Error(), failed) {
+				t.Fatalf("unknown redirect: %v", results[0].Error())
+			}
+			if err := results[1].Error(); err != nil {
+				t.Fatalf("ordinary %s: %v", kind, err)
+			}
+		})
+	}
+}
