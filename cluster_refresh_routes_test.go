@@ -27,11 +27,13 @@ func TestRefreshAmbiguousShardsUsesSlots(t *testing.T) {
 				if cmd.Commands()[1] == "SHARDS" {
 					return shards
 				}
-				return slotsResp
+				return NewResult(slicemsg(typeArray, []RedisMessage{reviewSlotsEntry(0, 16383, [2]any{"new", int64(7001)})}), nil)
 			}}
 			r := getClusterSlots(conn, time.Second, false).resolveAmbiguous(time.Second)
-			if r.useShards == tc.fallback {
-				t.Fatalf("wrong reply format: useShards=%v", r.useShards)
+			groups, _ := r.parse(false)
+			g := groups["new:7001"]
+			if len(g.slots) != 1 || g.slots[0] != [2]int64{0, 16383} {
+				t.Fatalf("resolved slots: %v", g.slots)
 			}
 			want := int32(1)
 			if tc.fallback {
