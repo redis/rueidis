@@ -9,8 +9,8 @@ replace (
 )
 
 require (
-	github.com/redis/rueidis v1.0.80
-	github.com/redis/rueidis/rueidisotelgcp v1.0.80
+	github.com/redis/rueidis v1.0.81
+	github.com/redis/rueidis/rueidisotelgcp v1.0.81
 )
 
 require (
@@ -21,7 +21,7 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
-	github.com/redis/rueidis/rueidisotel v1.0.80 // indirect
+	github.com/redis/rueidis/rueidisotel v1.0.81 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/detectors/gcp v1.47.0 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect

@@ -27,9 +27,13 @@
 package rueidiscompat
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +42,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/redis/rueidis"
 	"github.com/redis/rueidis/mock"
+	"go.uber.org/mock/gomock"
 )
 
 var _ = Describe("Commands", func() {
@@ -709,6 +714,14 @@ func testCmd(resp3 bool) {
 		tm2, err := adapter.Get(ctx, "time_key").Time()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(tm2).To(BeTemporally("==", tm))
+	})
+
+	It("allows to set custom error", func() {
+		e := errors.New("custom error")
+		cmd := Cmd{}
+		cmd.SetErr(e)
+		_, err := cmd.Result()
+		Expect(err).To(Equal(e))
 	})
 
 	It("InfoMap", func() {
@@ -1673,6 +1686,79 @@ func TestClusterShardsCmdFrom(t *testing.T) {
 	})
 }
 
+func TestMapStringSliceInterfaceCmdFrom(t *testing.T) {
+	t.Parallel()
+
+	t.Run("RESP3 map", func(t *testing.T) {
+		res := mock.Result(mock.RedisMap(map[string]rueidis.RedisMessage{
+			"a": mock.RedisArray(
+				mock.RedisMap(map[string]rueidis.RedisMessage{"team": mock.RedisString("x")}),
+				mock.RedisArray(mock.RedisArray(mock.RedisInt64(1), mock.RedisFloat64(2))),
+			),
+		}))
+		cmd := newMapStringSliceInterfaceCmd(res)
+		if err := cmd.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := map[string][]any{"a": {
+			map[string]any{"team": "x"},
+			[]any{[]any{int64(1), float64(2)}},
+		}}
+		if got := cmd.Val(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("RESP2 arrays", func(t *testing.T) {
+		// TS.MRANGE WITHLABELS: [[key, labels, samples], ...]
+		res := mock.Result(mock.RedisArray(
+			mock.RedisArray(
+				mock.RedisString("a"),
+				mock.RedisArray(mock.RedisArray(mock.RedisString("team"), mock.RedisString("x"))),
+				mock.RedisArray(mock.RedisArray(mock.RedisInt64(1), mock.RedisString("2"))),
+			),
+			mock.RedisArray(mock.RedisString("b"), mock.RedisArray()),
+		))
+		cmd := newMapStringSliceInterfaceCmd(res)
+		if err := cmd.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := map[string][]any{
+			"a": {
+				[]any{[]any{"team", "x"}},
+				[]any{[]any{int64(1), "2"}},
+			},
+			"b": {[]any{}},
+		}
+		if got := cmd.Val(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("RESP2 empty reply", func(t *testing.T) {
+		cmd := newMapStringSliceInterfaceCmd(mock.Result(mock.RedisArray()))
+		if err := cmd.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cmd.Val(); len(got) != 0 {
+			t.Fatalf("got %#v, want an empty map", got)
+		}
+	})
+
+	for name, entry := range map[string]rueidis.RedisMessage{
+		"RESP2 entry without key": mock.RedisArray(),
+		"RESP2 entry not array":   mock.RedisString("a"),
+		"RESP2 non-string key":    mock.RedisArray(mock.RedisInt64(1), mock.RedisArray()),
+		"RESP2 error value":       mock.RedisArray(mock.RedisString("a"), mock.RedisError("ERR x")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := newMapStringSliceInterfaceCmd(mock.Result(mock.RedisArray(entry))).Err(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
 // TestCacheHitCmd tests the IsCacheHit and setIsCacheHit functionality for Cmd
 func TestCacheHitCmd(t *testing.T) {
 	cmd := &Cmd{}
@@ -2112,5 +2198,534 @@ func TestCacheHitFromCachedResult(t *testing.T) {
 	}
 	if !newSliceCmd(cached(mock.RedisArray(mock.RedisArray(mock.RedisString("a")))), true).IsCacheHit() {
 		t.Error("SliceCmd (JSONObjKeys): expected IsCacheHit to be true")
+	}
+}
+
+type scanBinaryTarget struct {
+	raw string
+}
+
+func (b *scanBinaryTarget) UnmarshalBinary(data []byte) error {
+	b.raw = string(data)
+	return nil
+}
+
+func TestStringCmdScan(t *testing.T) {
+	ok := func(val string) *StringCmd { return &StringCmd{baseCmd[string]{val: val}} }
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var s string
+	check(ok("hello").Scan(&s))
+	var b []byte
+	check(ok("hello").Scan(&b))
+	var i int
+	check(ok("-42").Scan(&i))
+	var i8 int8
+	check(ok("-8").Scan(&i8))
+	var i16 int16
+	check(ok("-16").Scan(&i16))
+	var i32 int32
+	check(ok("-32").Scan(&i32))
+	var i64 int64
+	check(ok("-64").Scan(&i64))
+	var u uint
+	check(ok("7").Scan(&u))
+	var u8 uint8
+	check(ok("8").Scan(&u8))
+	var u16 uint16
+	check(ok("16").Scan(&u16))
+	var u32 uint32
+	check(ok("32").Scan(&u32))
+	var u64 uint64
+	check(ok("18446744073709551615").Scan(&u64))
+	var f32 float32
+	check(ok("1.5").Scan(&f32))
+	var f64 float64
+	check(ok("2.25").Scan(&f64))
+	var yes, no bool
+	check(ok("1").Scan(&yes))
+	check(ok("0").Scan(&no))
+	var tm time.Time
+	check(ok("2006-01-02T15:04:05.999999999Z").Scan(&tm))
+	var d time.Duration
+	check(ok("1500").Scan(&d))
+	var bin scanBinaryTarget
+	check(ok("payload").Scan(&bin))
+	var ip net.IP
+	origIP := net.ParseIP("192.168.1.1")
+	check(ok(str(origIP)).Scan(&ip))
+	if s != "hello" || string(b) != "hello" || i != -42 || i8 != -8 || i16 != -16 || i32 != -32 || i64 != -64 ||
+		u != 7 || u8 != 8 || u16 != 16 || u32 != 32 || u64 != 18446744073709551615 ||
+		f32 != 1.5 || f64 != 2.25 || !yes || no || !tm.Equal(time.Date(2006, 1, 2, 15, 4, 5, 999999999, time.UTC)) ||
+		d != 1500 || bin.raw != "payload" || !ip.Equal(origIP) {
+		t.Fatalf("unexpected values: %q %q %d %d %d %d %d %d %d %d %d %d %v %v %v %v %v %v %q %v",
+			s, b, i, i8, i16, i32, i64, u, u8, u16, u32, u64, f32, f64, yes, no, tm, d, bin.raw, ip)
+	}
+
+	for _, target := range []any{&i, &i8, &i16, &i32, &i64, &u, &u8, &u16, &u32, &u64, &f32, &f64, &tm, &d} {
+		if err := ok("not-a-number").Scan(target); err == nil {
+			t.Fatalf("expected parse error for %T", target)
+		}
+	}
+	if err := ok("x").Scan(nil); err == nil || err.Error() != "redis: Scan(nil)" {
+		t.Fatalf("unexpected error for nil: %v", err)
+	}
+	var c complex64
+	if err := ok("1").Scan(&c); err == nil || err.Error() != "redis: can't unmarshal *complex64 (consider implementing BinaryUnmarshaler)" {
+		t.Fatalf("unexpected error for an unsupported type: %v", err)
+	}
+	failed := &StringCmd{}
+	failed.SetErr(errors.New("boom"))
+	if err := failed.Scan(&s); err == nil || err.Error() != "boom" {
+		t.Fatalf("expected the command error, got %v", err)
+	}
+}
+
+func TestXAutoClaimWithDeletedCmd(t *testing.T) {
+	msgEntry := mock.RedisArray(
+		mock.RedisString("1-0"),
+		mock.RedisArray(mock.RedisString("k"), mock.RedisString("v")),
+	)
+	cmd := newXAutoClaimWithDeletedCmd(mock.Result(mock.RedisArray(
+		mock.RedisString("2-0"),
+		mock.RedisArray(msgEntry),
+		mock.RedisArray(mock.RedisString("0-1")),
+	)))
+	msgs, start, deleted, err := cmd.Result()
+	if err != nil || start != "2-0" || len(msgs) != 1 || msgs[0].ID != "1-0" || !reflect.DeepEqual(deleted, []string{"0-1"}) {
+		t.Fatalf("unexpected 3-element result: msgs=%v start=%q deleted=%v err=%v", msgs, start, deleted, err)
+	}
+	vMsgs, vStart, vDeleted := cmd.Val()
+	if cmd.Err() != nil || vStart != "2-0" || len(vMsgs) != 1 || !reflect.DeepEqual(vDeleted, []string{"0-1"}) {
+		t.Fatalf("unexpected Val/Err: %v %q %v %v", vMsgs, vStart, vDeleted, cmd.Err())
+	}
+
+	// 2-element reply (pre-7.0 servers without deleted IDs array)
+	cmd2 := newXAutoClaimWithDeletedCmd(mock.Result(mock.RedisArray(
+		mock.RedisString("0-0"),
+		mock.RedisArray(),
+	)))
+	if _, s, del, err := cmd2.Result(); err != nil || s != "0-0" || len(del) != 0 {
+		t.Fatalf("unexpected 2-element result: start=%q del=%v err=%v", s, del, err)
+	}
+
+	// SetVal
+	var manual XAutoClaimWithDeletedCmd
+	manual.SetVal([]XMessage{{ID: "9-0"}}, "10-0", []string{"8-0"})
+	if m, s, d := manual.Val(); len(m) != 1 || m[0].ID != "9-0" || s != "10-0" || !reflect.DeepEqual(d, []string{"8-0"}) {
+		t.Fatalf("unexpected SetVal result: %v %q %v", m, s, d)
+	}
+
+	// Error branches
+	for name, res := range map[string]rueidis.RedisResult{
+		"result-err":  mock.ErrorResult(errors.New("boom")),
+		"short-array": mock.Result(mock.RedisArray(mock.RedisString("0-0"))),
+		"bad-start":   mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisArray())),
+		"bad-range":   mock.Result(mock.RedisArray(mock.RedisString("0-0"), mock.RedisString("not-a-range"))),
+		"bad-deleted": mock.Result(mock.RedisArray(mock.RedisString("0-0"), mock.RedisArray(), mock.RedisInt64(1))),
+	} {
+		if err := newXAutoClaimWithDeletedCmd(res).Err(); err == nil {
+			t.Fatalf("case %s: expected error", name)
+		}
+	}
+}
+
+func TestPR244AdapterBranches(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	c := context.Background()
+	m := mock.NewClient(ctrl)
+	p := newPipeline(m)
+	p.SetIFEQ(c, "k", "v", "old", 0)
+	p.SetIFEQ(c, "k", "v", "old", KeepTTL)
+	p.SetIFEQ(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFEQ(c, "k", "v", "old", 2*time.Second)
+	p.SetIFEQGet(c, "k", "v", "old", 0)
+	p.SetIFEQGet(c, "k", "v", "old", KeepTTL)
+	p.SetIFEQGet(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFEQGet(c, "k", "v", "old", 2*time.Second)
+	p.SetArgs(c, "k", "v", SetArgs{Mode: "IFEQ", MatchValue: ""})
+	p.XAutoClaimWithDeleted(c, XAutoClaimArgs{Stream: "s", Group: "g", Consumer: "c", Start: "-"})
+	p.XAutoClaimWithDeleted(c, XAutoClaimArgs{Stream: "s", Group: "g", Consumer: "c", Start: "-", Count: 5})
+
+	want := [][]string{
+		{"SET", "k", "v", "IFEQ", "old"},
+		{"SET", "k", "v", "IFEQ", "old", "KEEPTTL"},
+		{"SET", "k", "v", "IFEQ", "old", "PX", "500"},
+		{"SET", "k", "v", "IFEQ", "old", "EX", "2"},
+		{"SET", "k", "v", "IFEQ", "old", "GET"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "KEEPTTL"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "PX", "500"},
+		{"SET", "k", "v", "IFEQ", "old", "GET", "EX", "2"},
+		{"SET", "k", "v", "IFEQ", ""},
+		{"XAUTOCLAIM", "s", "g", "c", "0", "-"},
+		{"XAUTOCLAIM", "s", "g", "c", "0", "-", "COUNT", "5"},
+	}
+	got := p.comp.client.(*proxy).cmds
+	if len(got) != len(want) {
+		t.Fatalf("got %d cmds, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i].Commands(), want[i]) {
+			t.Fatalf("cmd[%d] = %v, want %v", i, got[i].Commands(), want[i])
+		}
+	}
+
+	// Mutating a net.IP slice after queueing in a pipeline must not change the queued command bytes.
+	ip := net.IP{192, 168, 1, 1}
+	p.Set(c, "ip", ip, 0)
+	ip[3] = 2
+	ipCmd := p.comp.client.(*proxy).cmds[len(p.comp.client.(*proxy).cmds)-1].Commands()
+	if wantIP := []string{"SET", "ip", string(net.IP{192, 168, 1, 1})}; !reflect.DeepEqual(ipCmd, wantIP) {
+		t.Fatalf("queued net.IP command mutated: got %x, want %x", ipCmd[2], wantIP[2])
+	}
+
+	// SetArgs with Mode "IFEQ" and nil MatchValue must reject instead of sending "IFEQ GET".
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic for SetArgs Mode IFEQ with nil MatchValue")
+			}
+		}()
+		p.SetArgs(c, "k", "v", SetArgs{Mode: "IFEQ", MatchValue: nil, Get: true})
+	}()
+
+	// GetToBuffer transport error reports 0 bytes and the underlying error.
+	streamErr := errors.New("stream closed")
+	m.EXPECT().DoStream(c, mock.Match("GET", "k")).Return(mock.RedisResultStreamError(streamErr))
+	comp := NewAdapter(m)
+	gb := comp.GetToBuffer(c, "k", make([]byte, 8))
+	if n, err := gb.Result(); n != 0 || !errors.Is(err, streamErr) {
+		t.Fatalf("GetToBuffer stream error = (%d, %v), want (0, %v)", n, err, streamErr)
+	}
+}
+
+func TestIncrEXCmdParsing(t *testing.T) {
+	intCmd := newIncrEXIntCmd(mock.Result(mock.RedisArray(mock.RedisInt64(math.MinInt64), mock.RedisInt64(math.MaxInt64))))
+	if res, err := intCmd.Result(); err != nil || res != (IncrEXIntResult{Value: math.MinInt64, AppliedIncrement: math.MaxInt64}) {
+		t.Fatalf("unexpected int result: %+v, %v", res, err)
+	}
+	intStrCmd := newIncrEXIntCmd(mock.Result(mock.RedisArray(mock.RedisString("15"), mock.RedisString("-5"))))
+	if res, err := intStrCmd.Result(); err != nil || res != (IncrEXIntResult{Value: 15, AppliedIncrement: -5}) {
+		t.Fatalf("unexpected string-encoded int result: %+v, %v", res, err)
+	}
+	for name, res := range map[string]rueidis.RedisResult{
+		"result-err":  mock.ErrorResult(errors.New("boom")),
+		"nil":         mock.Result(mock.RedisNil()),
+		"wrong-len":   mock.Result(mock.RedisArray(mock.RedisInt64(1))),
+		"extra-len":   mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisInt64(2), mock.RedisInt64(3))),
+		"bad-value":   mock.Result(mock.RedisArray(mock.RedisString("nope"), mock.RedisInt64(1))),
+		"bad-applied": mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisString("nope"))),
+	} {
+		if err := newIncrEXIntCmd(res).Err(); err == nil {
+			t.Fatalf("int case %s: expected error", name)
+		}
+	}
+
+	floatDoubleCmd := newIncrEXFloatCmd(mock.Result(mock.RedisArray(mock.RedisFloat64(1.75), mock.RedisFloat64(0.25))))
+	if res, err := floatDoubleCmd.Result(); err != nil || res != (IncrEXFloatResult{Value: 1.75, AppliedIncrement: 0.25}) {
+		t.Fatalf("unexpected RESP3 double float result: %+v, %v", res, err)
+	}
+	floatStrCmd := newIncrEXFloatCmd(mock.Result(mock.RedisArray(mock.RedisBlobString("1.75"), mock.RedisBlobString("-0.25"))))
+	if res, err := floatStrCmd.Result(); err != nil || res != (IncrEXFloatResult{Value: 1.75, AppliedIncrement: -0.25}) {
+		t.Fatalf("unexpected RESP2 string float result: %+v, %v", res, err)
+	}
+	for name, res := range map[string]rueidis.RedisResult{
+		"result-err":  mock.ErrorResult(errors.New("boom")),
+		"nil":         mock.Result(mock.RedisNil()),
+		"wrong-len":   mock.Result(mock.RedisArray(mock.RedisString("1.75"))),
+		"extra-len":   mock.Result(mock.RedisArray(mock.RedisFloat64(1), mock.RedisFloat64(2), mock.RedisFloat64(3))),
+		"bad-value":   mock.Result(mock.RedisArray(mock.RedisString("not-a-float"), mock.RedisString("0.25"))),
+		"bad-applied": mock.Result(mock.RedisArray(mock.RedisString("1.75"), mock.RedisString("not-a-float"))),
+	} {
+		if err := newIncrEXFloatCmd(res).Err(); err == nil {
+			t.Fatalf("float case %s: expected error", name)
+		}
+	}
+	// Servers reply with fixed-point digits, so a value beyond float64 can be hundreds of digits long.
+	huge := "34" + strings.Repeat("0", 307)
+	for name, res := range map[string]rueidis.RedisResult{
+		"value-overflow":     mock.Result(mock.RedisArray(mock.RedisBlobString(huge), mock.RedisBlobString("0"))),
+		"value-neg-overflow": mock.Result(mock.RedisArray(mock.RedisBlobString("-"+huge), mock.RedisBlobString("-1.5"))),
+		"applied-overflow":   mock.Result(mock.RedisArray(mock.RedisBlobString("1e308"), mock.RedisBlobString(huge))),
+	} {
+		cmd := newIncrEXFloatCmd(res)
+		if err := cmd.Err(); !errors.Is(err, strconv.ErrRange) {
+			t.Fatalf("float range case %s: got %v, want strconv.ErrRange", name, err)
+		}
+		if v := cmd.Val(); v != (IncrEXFloatResult{}) {
+			t.Fatalf("float range case %s: got %+v, want a zero result", name, v)
+		}
+	}
+}
+
+func TestEvalShaErrNoScript(t *testing.T) {
+	if !strings.HasPrefix(ErrNoScript.Error(), "NOSCRIPT") {
+		t.Fatalf("unexpected ErrNoScript message: %q", ErrNoScript.Error())
+	}
+	if isNoScriptErr(nil) || !isNoScriptErr(ErrNoScript) || !isNoScriptErr(fmt.Errorf("wrap: %w", ErrNoScript)) {
+		t.Fatal("unexpected isNoScriptErr behavior for nil / ErrNoScript / wrapped ErrNoScript")
+	}
+	okCmd := newEvalShaCmd(mock.Result(mock.RedisString("ok")))
+	if v, err := okCmd.Result(); err != nil || v != "ok" {
+		t.Fatalf("expected ok result, got (%v, %v)", v, err)
+	}
+	for _, msg := range []string{
+		"NOSCRIPT",
+		"NOSCRIPT No matching script.",
+		"ERR NOSCRIPT",
+		"ERR NOSCRIPT No matching script.",
+	} {
+		cmd := newEvalShaCmd(mock.Result(mock.RedisError(msg)))
+		if !errors.Is(cmd.Err(), ErrNoScript) {
+			t.Fatalf("expected ErrNoScript for %q, got %v", msg, cmd.Err())
+		}
+	}
+	for _, msg := range []string{
+		"ERR something else",
+		"NOSCRIPTING custom error",
+		"ERR NOSCRIPTING custom error",
+		"noscript lowercase error",
+	} {
+		custom := newEvalShaCmd(mock.Result(mock.RedisError(msg)))
+		if errors.Is(custom.Err(), ErrNoScript) || custom.Err() == nil {
+			t.Fatalf("expected %q not to map to ErrNoScript, got %v", msg, custom.Err())
+		}
+	}
+
+	// Verify CacheCompat.EvalShaRO, Pipeline.EvalSha / EvalShaRO, and Script.Run / RunRO.
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	c := context.Background()
+	m := mock.NewClient(ctrl)
+	comp := NewAdapter(m)
+
+	m.EXPECT().DoCache(c, mock.Match("EVALSHA_RO", "deadbeef", "0"), time.Minute).
+		Return(mock.Result(mock.RedisError("NOSCRIPT No matching script.")))
+	if err := comp.Cache(time.Minute).EvalShaRO(c, "deadbeef", nil).Err(); !errors.Is(err, ErrNoScript) {
+		t.Fatalf("CacheCompat.EvalShaRO err = %v, want ErrNoScript", err)
+	}
+
+	m.EXPECT().DoMulti(c,
+		mock.Match("EVALSHA", "deadbeef", "0"),
+		mock.Match("EVALSHA_RO", "deadbeef", "0"),
+	).Return([]rueidis.RedisResult{
+		mock.Result(mock.RedisError("NOSCRIPT No matching script.")),
+		mock.Result(mock.RedisError("ERR NOSCRIPT No matching script.")),
+	})
+	pipe := comp.Pipeline()
+	c1 := pipe.EvalSha(c, "deadbeef", nil)
+	c2 := pipe.EvalShaRO(c, "deadbeef", nil)
+	if _, err := pipe.Exec(c); !errors.Is(err, ErrNoScript) {
+		t.Fatalf("Pipeline.Exec err = %v, want ErrNoScript", err)
+	}
+	if !errors.Is(c1.Err(), ErrNoScript) || !errors.Is(c2.Err(), ErrNoScript) {
+		t.Fatalf("Pipeline EvalSha errs = (%v, %v), want ErrNoScript", c1.Err(), c2.Err())
+	}
+
+	script := NewScript("return 1")
+	m.EXPECT().Do(c, mock.Match("EVALSHA", script.Hash(), "0")).
+		Return(mock.Result(mock.RedisError("NOSCRIPT No matching script.")))
+	m.EXPECT().Do(c, mock.Match("EVAL", "return 1", "0")).
+		Return(mock.Result(mock.RedisInt64(1)))
+	if v, err := script.Run(c, comp, nil).Int64(); err != nil || v != 1 {
+		t.Fatalf("Script.Run retry = (%d, %v), want (1, nil)", v, err)
+	}
+
+	m.EXPECT().Do(c, mock.Match("EVALSHA", script.Hash(), "0")).
+		Return(mock.Result(mock.RedisInt64(5)))
+	if v, err := script.Run(c, comp, nil).Int64(); err != nil || v != 5 {
+		t.Fatalf("Script.Run hit = (%d, %v), want (5, nil)", v, err)
+	}
+
+	m.EXPECT().Do(c, mock.Match("EVALSHA_RO", script.Hash(), "0")).
+		Return(mock.Result(mock.RedisError("NOSCRIPT No matching script.")))
+	m.EXPECT().Do(c, mock.Match("EVAL_RO", "return 1", "0")).
+		Return(mock.Result(mock.RedisInt64(1)))
+	if v, err := script.RunRO(c, comp, nil).Int64(); err != nil || v != 1 {
+		t.Fatalf("Script.RunRO retry = (%d, %v), want (1, nil)", v, err)
+	}
+
+	m.EXPECT().Do(c, mock.Match("EVALSHA_RO", script.Hash(), "0")).
+		Return(mock.Result(mock.RedisInt64(7)))
+	if v, err := script.RunRO(c, comp, nil).Int64(); err != nil || v != 7 {
+		t.Fatalf("Script.RunRO hit = (%d, %v), want (7, nil)", v, err)
+	}
+}
+
+func TestValkey92AndXReadAdapterBranches(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	c := context.Background()
+	m := mock.NewClient(ctrl)
+	p := newPipeline(m)
+
+	p.DelExArgs(c, "k", DelExArgs{})
+	p.DelExArgs(c, "k", DelExArgs{Mode: "ifeq", MatchValue: "v"})
+	p.DelExArgs(c, "k", DelExArgs{Mode: "IFNE", MatchValue: ""})
+	p.DelExArgs(c, "k", DelExArgs{Mode: "IFDEQ", MatchDigest: 0x0123456789abcdef})
+	p.DelExArgs(c, "k", DelExArgs{Mode: "IFDNE", MatchDigest: 0})
+	p.DelExArgs(c, "k", DelExArgs{Mode: "ifdeq", MatchDigest: math.MaxUint64})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{
+		By: 2, HasBy: true, LBound: -5, HasLBound: true, UBound: 10, HasUBound: true,
+		Saturate: true, Expiration: &ExpirationOption{Mode: EX, Value: 60}, ENX: true,
+	})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{
+		By: math.MinInt64, HasBy: true, LBound: math.MinInt64, HasLBound: true, UBound: math.MaxInt64, HasUBound: true,
+		Expiration: &ExpirationOption{Mode: EXAT, Value: 4102444800},
+	})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{Expiration: &ExpirationOption{Mode: PXAT, Value: 4102444800000}})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{Expiration: &ExpirationOption{Mode: PERSIST}})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{Expiration: &ExpirationOption{}})
+	p.IncrEXInt(c, "k", IncrEXIntArgs{Expiration: &ExpirationOption{Mode: KEEPTTL, Value: 60}})
+	p.IncrEXFloat(c, "k", IncrEXFloatArgs{By: 0.5})
+	p.IncrEXFloat(c, "k", IncrEXFloatArgs{
+		By: 1e-5, LBound: 0, HasLBound: true, UBound: 5, HasUBound: true,
+		Saturate: true, Expiration: &ExpirationOption{Mode: PX, Value: 500}, ENX: true,
+	})
+	p.SetIFNE(c, "k", "v", "old", 0)
+	p.SetIFNE(c, "k", "v", "old", KeepTTL)
+	p.SetIFNE(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFNE(c, "k", "v", "old", 2*time.Second)
+	p.SetIFNEGet(c, "k", "v", "old", 0)
+	p.SetIFNEGet(c, "k", "v", "old", KeepTTL)
+	p.SetIFNEGet(c, "k", "v", "old", 500*time.Millisecond)
+	p.SetIFNEGet(c, "k", "v", "old", 2*time.Second)
+	p.SetArgs(c, "k", "v", SetArgs{Mode: "IFNE", MatchValue: ""})
+	p.XDelEx(c, "s", "", "1-0")
+	p.XDelEx(c, "s", "KEEPREF", "1-0", "2-0")
+	p.XAckDel(c, "s", "g", "", "1-0")
+	p.XAckDel(c, "s", "g", "DELREF", "1-0", "2-0")
+	p.XRead(c, XReadArgs{Streams: []string{"s1", "s2"}, ID: "+", Count: 2, Block: -1})
+	p.XRead(c, XReadArgs{Streams: []string{"s1"}, ID: "+", Block: 0})
+
+	want := [][]string{
+		{"DELEX", "k"},
+		{"DELEX", "k", "IFEQ", "v"},
+		{"DELEX", "k", "IFNE", ""},
+		{"DELEX", "k", "IFDEQ", "0123456789abcdef"},
+		{"DELEX", "k", "IFDNE"},
+		{"DELEX", "k", "IFDEQ", "ffffffffffffffff"},
+		{"INCREX", "k"},
+		{"INCREX", "k", "BYINT", "2", "LBOUND", "-5", "UBOUND", "10", "SATURATE", "EX", "60", "ENX"},
+		{"INCREX", "k", "BYINT", "-9223372036854775808", "LBOUND", "-9223372036854775808", "UBOUND", "9223372036854775807", "EXAT", "4102444800"},
+		{"INCREX", "k", "PXAT", "4102444800000"},
+		{"INCREX", "k", "PERSIST"},
+		{"INCREX", "k"},
+		{"INCREX", "k"},
+		{"INCREX", "k", "BYFLOAT", "0.5"},
+		{"INCREX", "k", "BYFLOAT", "0.00001", "LBOUND", "0", "UBOUND", "5", "SATURATE", "PX", "500", "ENX"},
+		{"SET", "k", "v", "IFNE", "old"},
+		{"SET", "k", "v", "IFNE", "old", "KEEPTTL"},
+		{"SET", "k", "v", "IFNE", "old", "PX", "500"},
+		{"SET", "k", "v", "IFNE", "old", "EX", "2"},
+		{"SET", "k", "v", "IFNE", "old", "GET"},
+		{"SET", "k", "v", "IFNE", "old", "GET", "KEEPTTL"},
+		{"SET", "k", "v", "IFNE", "old", "GET", "PX", "500"},
+		{"SET", "k", "v", "IFNE", "old", "GET", "EX", "2"},
+		{"SET", "k", "v", "IFNE", ""},
+		{"XDELEX", "s", "IDS", "1", "1-0"},
+		{"XDELEX", "s", "KEEPREF", "IDS", "2", "1-0", "2-0"},
+		{"XACKDEL", "s", "g", "IDS", "1", "1-0"},
+		{"XACKDEL", "s", "g", "DELREF", "IDS", "2", "1-0", "2-0"},
+		{"XREAD", "COUNT", "2", "STREAMS", "s1", "s2", "+", "+"},
+		{"XREAD", "BLOCK", "0", "STREAMS", "s1", "+"},
+	}
+	got := p.comp.client.(*proxy).cmds
+	if len(got) != len(want) {
+		t.Fatalf("got %d cmds, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i].Commands(), want[i]) {
+			t.Fatalf("cmd[%d] = %v, want %v", i, got[i].Commands(), want[i])
+		}
+	}
+	if got[len(got)-2].IsBlock() || !got[len(got)-1].IsBlock() {
+		t.Fatalf("XRead IsBlock = (%v, %v), want (false, true)", got[len(got)-2].IsBlock(), got[len(got)-1].IsBlock())
+	}
+
+	// Verify Pipeline.Exec decodes XAckDel, XDelEx, IncrEXInt, and IncrEXFloat properly.
+	execPipe := newPipeline(m)
+	m.EXPECT().DoMulti(c,
+		mock.Match("XACKDEL", "s", "g", "KEEPREF", "IDS", "2", "1-0", "9-0"),
+		mock.Match("XDELEX", "s", "ACKED", "IDS", "2", "1-0", "9-0"),
+		mock.Match("INCREX", "k", "BYINT", "3"),
+		mock.Match("INCREX", "k", "BYFLOAT", "0.25"),
+	).Return([]rueidis.RedisResult{
+		mock.Result(mock.RedisArray(mock.RedisInt64(1), mock.RedisInt64(-1))),
+		mock.Result(mock.RedisArray(mock.RedisInt64(2), mock.RedisInt64(-1))),
+		mock.Result(mock.RedisArray(mock.RedisInt64(13), mock.RedisInt64(3))),
+		mock.Result(mock.RedisArray(mock.RedisFloat64(1.75), mock.RedisFloat64(0.25))),
+	})
+	ackDelCmd := execPipe.XAckDel(c, "s", "g", "KEEPREF", "1-0", "9-0")
+	delExCmd := execPipe.XDelEx(c, "s", "ACKED", "1-0", "9-0")
+	incrIntCmd := execPipe.IncrEXInt(c, "k", IncrEXIntArgs{By: 3, HasBy: true})
+	incrFloatCmd := execPipe.IncrEXFloat(c, "k", IncrEXFloatArgs{By: 0.25})
+	if _, err := execPipe.Exec(c); err != nil {
+		t.Fatalf("Pipeline.Exec err = %v", err)
+	}
+	if !reflect.DeepEqual(ackDelCmd.Val(), []any{int64(1), int64(-1)}) {
+		t.Fatalf("Pipeline XAckDel = %#v", ackDelCmd.Val())
+	}
+	if !reflect.DeepEqual(delExCmd.Val(), []any{int64(2), int64(-1)}) {
+		t.Fatalf("Pipeline XDelEx = %#v", delExCmd.Val())
+	}
+	if incrIntCmd.Val() != (IncrEXIntResult{Value: 13, AppliedIncrement: 3}) {
+		t.Fatalf("Pipeline IncrEXInt = %+v", incrIntCmd.Val())
+	}
+	if incrFloatCmd.Val() != (IncrEXFloatResult{Value: 1.75, AppliedIncrement: 0.25}) {
+		t.Fatalf("Pipeline IncrEXFloat = %+v", incrFloatCmd.Val())
+	}
+
+	// SetArgs and DelExArgs must reject an invalid Mode or a nil MatchValue up front.
+	assertPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("expected panic for %s", name)
+			}
+		}()
+		fn()
+	}
+	assertPanic("SetArgs Mode IFNE nil MatchValue", func() {
+		p.SetArgs(c, "k", "v", SetArgs{Mode: "IFNE", MatchValue: nil, Get: true})
+	})
+	for _, mode := range []string{"IFEQ", "IFNE"} {
+		assertPanic("DelExArgs Mode "+mode+" nil MatchValue", func() {
+			p.DelExArgs(c, "k", DelExArgs{Mode: mode, MatchValue: nil})
+		})
+	}
+	assertPanic("DelExArgs invalid Mode", func() {
+		p.DelExArgs(c, "k", DelExArgs{Mode: "BOGUS", MatchValue: "v"})
+	})
+}
+
+func TestXStreamSliceCmdOrderAndDuplicates(t *testing.T) {
+	entry1 := mock.RedisArray(mock.RedisString("1-0"), mock.RedisArray(mock.RedisString("k"), mock.RedisString("v1")))
+	entry2 := mock.RedisArray(mock.RedisString("2-0"), mock.RedisArray(mock.RedisString("k"), mock.RedisString("v2")))
+	res := mock.Result(mock.RedisArray(
+		mock.RedisArray(mock.RedisString("s"), mock.RedisArray(entry1)),
+		mock.RedisArray(mock.RedisString("s"), mock.RedisArray(entry2)),
+	))
+	got, err := newXStreamSliceCmd(res).Result()
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	want := []XStream{
+		{Stream: "s", Messages: []XMessage{{ID: "1-0", Values: map[string]any{"k": "v1"}}}},
+		{Stream: "s", Messages: []XMessage{{ID: "2-0", Values: map[string]any{"k": "v2"}}}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if err := newXStreamSliceCmd(mock.ErrorResult(errors.New("boom"))).Err(); err == nil {
+		t.Fatal("expected error")
 	}
 }

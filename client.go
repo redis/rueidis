@@ -97,21 +97,20 @@ retry:
 		var ml []Completed
 	recover:
 		ml = ml[:0]
-		var txIdx int // check transaction block, if zero, then not in transaction
+		txIdx := -1 // -1 means no open transaction.
 		for i, resp := range resps {
 			if resp.NonRedisError() == errConnExpired {
-				if txIdx > 0 {
+				if txIdx >= 0 {
 					ml = multi[txIdx:]
 				} else {
 					ml = multi[i:]
 				}
 				break
 			}
-			// if no error, then check if transaction block
-			if isMulti(multi[i]) {
+			if isMulti(multi[i]) && resp.Error() == nil {
 				txIdx = i
-			} else if isExec(multi[i]) {
-				txIdx = 0
+			} else if txIdx >= 0 && endsTransaction(multi[i], resp) {
+				txIdx = -1
 			}
 		}
 		if len(ml) > 0 {
@@ -305,16 +304,23 @@ retry:
 		return fillErrs(len(multi), err)
 	}
 	resp = c.wire.DoMulti(ctx, multi...).s
-	for i, cmd := range multi {
-		if retryable && isRetryable(resp[i].Error(), c.wire, ctx) {
-			shouldRetry := c.retryHandler.WaitOrSkipRetry(
-				ctx, attempts, multi[i], resp[i].Error(),
-			)
-			if shouldRetry {
-				attempts++
-				goto retry
+	if retryable {
+		for i, cmd := range multi {
+			if isRetryable(resp[i].Error(), c.wire, ctx) {
+				shouldRetry := c.retryHandler.WaitOrSkipRetry(
+					ctx, attempts, cmd, resp[i].Error(),
+				)
+				if shouldRetry {
+					attempts++
+					goto retry
+				}
 			}
 		}
+	}
+	// Recycle only after the retry decision: a command returned to the pool
+	// before a later reply triggers a retry would be cleared (or reused by
+	// another goroutine) when the batch is resent.
+	for i, cmd := range multi {
 		if resp[i].NonRedisError() == nil {
 			cmds.PutCompleted(cmd)
 		}

@@ -8,7 +8,7 @@ require (
 	cloud.google.com/go/compute/metadata v0.10.0
 	cloud.google.com/go/secretmanager v1.21.0
 	github.com/googleapis/gax-go/v2 v2.24.1
-	github.com/redis/rueidis v1.0.80
+	github.com/redis/rueidis v1.0.81
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/api v0.298.0
 	google.golang.org/grpc v1.84.0

@@ -399,6 +399,16 @@ func (r RedisResult) AsXRead() (v map[string][]XRangeEntry, err error) {
 	return
 }
 
+// AsXReadStreams delegates to RedisMessage.AsXReadStreams
+func (r RedisResult) AsXReadStreams() (v []XReadStream, err error) {
+	if r.err != nil {
+		err = r.err
+	} else {
+		v, err = r.val.AsXReadStreams()
+	}
+	return
+}
+
 // AsXRangeSlice delegates to RedisMessage.AsXRangeSlice
 func (r RedisResult) AsXRangeSlice() (v XRangeSlice, err error) {
 	if r.err != nil {
@@ -1065,6 +1075,64 @@ func (m *RedisMessage) AsXRead() (ret map[string][]XRangeEntry, err error) {
 	return nil, fmt.Errorf("%w: redis message type %s is not a map/array/set", errParse, typeNames[typ])
 }
 
+// XReadStream is one stream and its entries in an XREAD or XREADGROUP reply.
+type XReadStream struct {
+	Stream   string
+	Messages []XRangeEntry
+}
+
+// AsXReadStreams converts an XREAD/XREADGROUP response to []XReadStream, keeping the
+// reply order of the streams and any repeated stream keys in both RESP2 and RESP3.
+func (m *RedisMessage) AsXReadStreams() (ret []XReadStream, err error) {
+	if err = m.Error(); err != nil {
+		return nil, err
+	}
+	if m.IsMap() {
+		vals := m.values()
+		if len(vals)%2 != 0 {
+			return nil, fmt.Errorf("got %d, wanted even", len(vals))
+		}
+		ret = make([]XReadStream, 0, len(vals)/2)
+		for i := 0; i < len(vals); i += 2 {
+			stream, err := vals[i].ToString()
+			if err != nil {
+				return nil, err
+			}
+			msgs, err := vals[i+1].AsXRange()
+			if err != nil {
+				return nil, err
+			}
+			ret = append(ret, XReadStream{Stream: stream, Messages: msgs})
+		}
+		return ret, nil
+	}
+	if m.IsArray() {
+		vals := m.values()
+		ret = make([]XReadStream, 0, len(vals))
+		for i := range vals {
+			pair, err := vals[i].ToArray()
+			if err != nil {
+				return nil, err
+			}
+			if len(pair) != 2 {
+				return nil, fmt.Errorf("got %d, wanted 2", len(pair))
+			}
+			stream, err := pair[0].ToString()
+			if err != nil {
+				return nil, err
+			}
+			msgs, err := pair[1].AsXRange()
+			if err != nil {
+				return nil, err
+			}
+			ret = append(ret, XReadStream{Stream: stream, Messages: msgs})
+		}
+		return ret, nil
+	}
+	typ := m.typ
+	return nil, fmt.Errorf("%w: redis message type %s is not a map/array/set", errParse, typeNames[typ])
+}
+
 // New slice-based structures that preserve order and duplicates
 type XRangeSlice struct {
 	ID          string
@@ -1284,7 +1352,7 @@ func (m *RedisMessage) AsStrMap() (map[string]string, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			r[k.string()] = v.string()
+			r[k.mapKey()] = v.string()
 		}
 		return r, nil
 	}
@@ -1304,13 +1372,13 @@ func (m *RedisMessage) AsIntMap() (map[string]int64, error) {
 		for i := 0; i < len(m.values()); i += 2 {
 			k := m.values()[i]
 			v := m.values()[i+1]
-			if k.typ == typeBlobString || k.typ == typeSimpleString {
+			if k.typ == typeBlobString || k.typ == typeSimpleString || k.typ == typeInteger {
 				if len(v.string()) != 0 {
-					if r[k.string()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
+					if r[k.mapKey()], err = strconv.ParseInt(v.string(), 10, 64); err != nil {
 						return nil, err
 					}
 				} else if v.typ == typeInteger || v.typ == typeNull {
-					r[k.string()] = v.intlen
+					r[k.mapKey()] = v.intlen
 				}
 			}
 		}
@@ -1563,10 +1631,11 @@ func (m *RedisMessage) ToAny() (any, error) {
 	case typeMap:
 		vs := make(map[string]any, len(m.values())/2)
 		for i := 0; i < len(m.values()); i += 2 {
+			k := m.values()[i].mapKey()
 			if v, err := m.values()[i+1].ToAny(); err != nil && !IsRedisNil(err) {
-				vs[m.values()[i].string()] = err
+				vs[k] = err
 			} else {
-				vs[m.values()[i].string()] = v
+				vs[k] = v
 			}
 		}
 		return vs, nil
@@ -1640,6 +1709,15 @@ func (m *RedisMessage) setExpireAt(pttl int64) {
 	m.ttl[4] = byte(pttl >> 32)
 	m.ttl[5] = byte(pttl >> 40)
 	m.ttl[6] = byte(pttl >> 48)
+}
+
+// mapKey returns the key of a map entry as a string. Integer keys, such as the
+// buckets in a LATENCY HISTOGRAM reply, are formatted in base 10.
+func (m *RedisMessage) mapKey() string {
+	if m.typ == typeInteger {
+		return strconv.FormatInt(m.intlen, 10)
+	}
+	return m.string()
 }
 
 func toMap(values []RedisMessage) (map[string]RedisMessage, error) {
