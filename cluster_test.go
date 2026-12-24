@@ -12244,7 +12244,7 @@ func TestClusterDoMultiTransactionStaysCoherent(t *testing.T) {
 	nr.commands = append(nr.commands, multiCmd, setCmd, execCmd, hgetCmd)
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained/removed after rebucket, got %+v", retries.m[oldConn])
@@ -12325,7 +12325,7 @@ func TestClusterRebucketRetriesSpanStaysWhenSlotUnchanged(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build(), client.B().Exec().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	kept := retries.m[oldConn]
 	if kept == nil || len(kept.commands) != 3 {
@@ -12359,7 +12359,7 @@ func TestClusterRebucketRetriesSpanStaysWhenSlotUnmapped(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build(), client.B().Exec().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	kept := retries.m[oldConn]
 	if kept == nil || len(kept.commands) != 3 {
@@ -12394,7 +12394,7 @@ func TestClusterRebucketRetriesPartialSpanWithoutExec(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained, got %+v", retries.m[oldConn])
@@ -12426,7 +12426,7 @@ func TestClusterRebucketRetriesAskOnlyBucket(t *testing.T) {
 	nr.cAskings = append(nr.cAskings, client.B().Get().Key("{t}k").Build())
 	retries.m[askConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	kept := retries.m[askConn]
 	if kept == nil || len(kept.cAskings) != 1 {
@@ -12484,7 +12484,7 @@ func TestClusterRebucketRetriesKeylessConsolidates(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Ping().Build(), client.B().Ping().Build(), client.B().Ping().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained, got %+v", retries.m[oldConn])

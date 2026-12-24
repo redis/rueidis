@@ -1210,8 +1210,7 @@ func (c *clusterClient) doresultfn(
 // aIndexes) stay pinned to the conn that redirectOrNew already selected.
 // A MULTI..EXEC transaction span is moved as a unit to _pick(slot, false)
 // (the primary) so a transaction never splits across two conns.
-func (c *clusterClient) rebucketRetries(retries *connretry, primary ...bool) {
-	forcePrimary := len(primary) > 0 && primary[0]
+func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool) {
 	targets := resolvedMovedTargets(retries.Unknown)
 	type moved struct {
 		nc     conn
@@ -1376,6 +1375,13 @@ func (c *clusterClient) DoMulti(ctx context.Context, multi ...Completed) []Redis
 	}
 	defer connretryp.Put(retries)
 
+	var held *connretry
+	defer func() {
+		if held != nil {
+			connretryp.Put(held)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
@@ -1404,6 +1410,10 @@ retry:
 	mu.Unlock()
 	c.doretry(ctx, cc1, results, retries, re1, &mu, &wg, attempts, hasInit)
 	wg.Wait()
+	resumed := held != nil && len(held.m) != 0
+	if resumed {
+		restoreHeldRetries(retries, held)
+	}
 
 	if len(retries.m) != 0 {
 		if retries.Redirects > 0 {
@@ -1421,12 +1431,30 @@ retry:
 				if len(retries.m) == 0 {
 					return results.s
 				}
+				clear(retries.Unknown)
+				retries.Unknown = retries.Unknown[:0]
+			}
+			if held == nil {
+				held = connretryp.Get(0, 0)
+			}
+			holdUnresolvedRetries(retries, held, hasInit)
+			if len(retries.m) == 0 && len(held.m) != 0 {
+				restoreHeldRetries(retries, held)
+				if err := c.waitForOwners(ctx, retries.Unknown...); err != nil {
+					if err != ErrNoSlot {
+						failMovedTransactions(results.s, multi, err)
+					}
+					removeUnknownRetries(retries)
+					if len(retries.m) == 0 {
+						return results.s
+					}
+				}
 			}
 			c.rebucketRetries(retries, hasInit)
 			clear(retries.Unknown)
 			retries.Unknown = retries.Unknown[:0]
 		}
-		if retries.Redirects > 0 {
+		if retries.Redirects > 0 || resumed {
 			retries.Redirects = 0
 			goto retry
 		}
@@ -1889,6 +1917,13 @@ func (c *clusterClient) DoMultiCache(ctx context.Context, multi ...CacheableTTL)
 	}
 	defer connretrycachep.Put(retries)
 
+	var held *connretrycache
+	defer func() {
+		if held != nil {
+			connretrycachep.Put(held)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
@@ -1917,6 +1952,10 @@ retry:
 	mu.Unlock()
 	c.doretrycache(ctx, cc1, results, retries, re1, &mu, &wg, attempts)
 	wg.Wait()
+	resumed := held != nil && len(held.m) != 0
+	if resumed {
+		restoreHeldCacheRetries(retries, held)
+	}
 
 	if len(retries.m) != 0 {
 		if retries.Redirects > 0 {
@@ -1934,12 +1973,30 @@ retry:
 				if len(retries.m) == 0 {
 					return results.s
 				}
+				clear(retries.Unknown)
+				retries.Unknown = retries.Unknown[:0]
+			}
+			if held == nil {
+				held = connretrycachep.Get(0, 0)
+			}
+			holdUnresolvedCacheRetries(retries, held)
+			if len(retries.m) == 0 && len(held.m) != 0 {
+				restoreHeldCacheRetries(retries, held)
+				if err := c.waitForOwners(ctx, retries.Unknown...); err != nil {
+					if err != ErrNoSlot {
+						failUnknownMoved(results.s, err)
+					}
+					removeUnknownCacheRetries(retries)
+					if len(retries.m) == 0 {
+						return results.s
+					}
+				}
 			}
 			c.rebucketRetriesCache(retries)
 			clear(retries.Unknown)
 			retries.Unknown = retries.Unknown[:0]
 		}
-		if retries.Redirects > 0 {
+		if retries.Redirects > 0 || resumed {
 			retries.Redirects = 0
 			goto retry
 		}
@@ -2359,6 +2416,188 @@ func removeUnknownCacheRetries(retries *connretrycache) {
 			retrycachep.Put(nr)
 		}
 	}
+}
+
+// Hold commands whose slot still has no route. Other slots can follow their
+// redirects before these commands wait again. Same-slot commands stay ordered.
+func holdUnresolvedRetries(retries, held *connretry, hasInit bool) {
+	blocked, slots := unresolvedMoved(retries.Unknown)
+	if len(blocked) == 0 {
+		return
+	}
+	for cc, nr := range retries.m {
+		var dst *retry
+		move := func(index int, cmd Completed, ask bool) {
+			if dst == nil {
+				dst = held.m[cc]
+				if dst == nil {
+					dst = retryp.Get(0, 1)
+					held.m[cc] = dst
+				}
+			}
+			if ask {
+				dst.aIndexes = append(dst.aIndexes, index)
+				dst.cAskings = append(dst.cAskings, cmd)
+			} else {
+				dst.cIndexes = append(dst.cIndexes, index)
+				dst.commands = append(dst.commands, cmd)
+			}
+			blocked[index] = true
+		}
+		n := 0
+		for i, index := range nr.cIndexes {
+			cmd := nr.commands[i]
+			if blocked[index] || slots[cmd.Slot()] || hasInit {
+				move(index, cmd, false)
+			} else {
+				nr.cIndexes[n] = index
+				nr.commands[n] = cmd
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		n = 0
+		for i, index := range nr.aIndexes {
+			cmd := nr.cAskings[i]
+			if blocked[index] || slots[cmd.Slot()] || hasInit {
+				move(index, cmd, true)
+			} else {
+				nr.aIndexes[n] = index
+				nr.cAskings[n] = cmd
+				n++
+			}
+		}
+		nr.aIndexes, nr.cAskings = nr.aIndexes[:n], nr.cAskings[:n]
+		if len(nr.commands) == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retryp.Put(nr)
+		}
+	}
+	kept := retries.Unknown[:0]
+	for _, m := range retries.Unknown {
+		if blocked[m.index] {
+			held.Unknown = append(held.Unknown, m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	retries.Unknown = kept
+}
+
+func restoreHeldRetries(retries, held *connretry) {
+	for cc, nr := range held.m {
+		if dst := retries.m[cc]; dst != nil {
+			dst.cIndexes = append(dst.cIndexes, nr.cIndexes...)
+			dst.commands = append(dst.commands, nr.commands...)
+			dst.aIndexes = append(dst.aIndexes, nr.aIndexes...)
+			dst.cAskings = append(dst.cAskings, nr.cAskings...)
+			retryp.Put(nr)
+		} else {
+			retries.m[cc] = nr
+		}
+		delete(held.m, cc)
+	}
+	retries.Unknown = append(retries.Unknown, held.Unknown...)
+	clear(held.Unknown)
+	held.Unknown = held.Unknown[:0]
+}
+
+func holdUnresolvedCacheRetries(retries, held *connretrycache) {
+	blocked, slots := unresolvedMoved(retries.Unknown)
+	if len(blocked) == 0 {
+		return
+	}
+	for cc, nr := range retries.m {
+		var dst *retrycache
+		move := func(index int, cmd CacheableTTL, ask bool) {
+			if dst == nil {
+				dst = held.m[cc]
+				if dst == nil {
+					dst = retrycachep.Get(0, 1)
+					held.m[cc] = dst
+				}
+			}
+			if ask {
+				dst.aIndexes = append(dst.aIndexes, index)
+				dst.cAskings = append(dst.cAskings, cmd)
+			} else {
+				dst.cIndexes = append(dst.cIndexes, index)
+				dst.commands = append(dst.commands, cmd)
+			}
+			blocked[index] = true
+		}
+		n := 0
+		for i, index := range nr.cIndexes {
+			cmd := nr.commands[i]
+			if blocked[index] || slots[cmd.Cmd.Slot()] {
+				move(index, cmd, false)
+			} else {
+				nr.cIndexes[n] = index
+				nr.commands[n] = cmd
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		n = 0
+		for i, index := range nr.aIndexes {
+			cmd := nr.cAskings[i]
+			if blocked[index] || slots[cmd.Cmd.Slot()] {
+				move(index, cmd, true)
+			} else {
+				nr.aIndexes[n] = index
+				nr.cAskings[n] = cmd
+				n++
+			}
+		}
+		nr.aIndexes, nr.cAskings = nr.aIndexes[:n], nr.cAskings[:n]
+		if len(nr.commands) == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retrycachep.Put(nr)
+		}
+	}
+	kept := retries.Unknown[:0]
+	for _, m := range retries.Unknown {
+		if blocked[m.index] {
+			held.Unknown = append(held.Unknown, m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	retries.Unknown = kept
+}
+
+func restoreHeldCacheRetries(retries, held *connretrycache) {
+	for cc, nr := range held.m {
+		if dst := retries.m[cc]; dst != nil {
+			dst.cIndexes = append(dst.cIndexes, nr.cIndexes...)
+			dst.commands = append(dst.commands, nr.commands...)
+			dst.aIndexes = append(dst.aIndexes, nr.aIndexes...)
+			dst.cAskings = append(dst.cAskings, nr.cAskings...)
+			retrycachep.Put(nr)
+		} else {
+			retries.m[cc] = nr
+		}
+		delete(held.m, cc)
+	}
+	retries.Unknown = append(retries.Unknown, held.Unknown...)
+	clear(held.Unknown)
+	held.Unknown = held.Unknown[:0]
+}
+
+func unresolvedMoved(moved []unknownMoved) (map[int]bool, map[uint16]bool) {
+	var blocked map[int]bool
+	var slots map[uint16]bool
+	for _, m := range moved {
+		if m.target == nil {
+			if blocked == nil {
+				blocked = make(map[int]bool)
+				slots = make(map[uint16]bool)
+			}
+			blocked[m.index] = true
+			slots[m.slot] = true
+		}
+	}
+	return blocked, slots
 }
 
 func resolvedMovedTargets(moved []unknownMoved) map[int]conn {

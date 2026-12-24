@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -301,5 +302,70 @@ func TestMovedReviewOrdinaryRedirectSurvivesRefreshError(t *testing.T) {
 				t.Fatalf("ordinary %s: %v", kind, err)
 			}
 		})
+	}
+}
+
+func TestMovedReviewMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		for _, heals := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cached=%v/heals=%v", cached, heals), func(t *testing.T) {
+				var queries, oldSends, ordinarySends atomic.Int32
+				topology := func(last int64) RedisResult {
+					return NewResult(slicemsg(typeArray, []RedisMessage{slicemsg(typeArray, []RedisMessage{{typ: typeInteger, intlen: 0}, {typ: typeInteger, intlen: last}, slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.4.1"), {typ: typeInteger, intlen: 0}})})}), nil)
+				}
+				c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+					n := queries.Add(1)
+					if n == 1 {
+						return slotsResp
+					}
+					if heals && n >= 4 {
+						return topology(16383)
+					}
+					return topology(8192)
+				}, func(dst string, cmd Completed) RedisResult {
+					if dst == "127.0.0.1:0" {
+						if cmd.Commands()[1] == "a" {
+							if oldSends.Add(1) > 1 {
+								return NewErrorResult(io.EOF)
+							}
+							return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+						}
+						return NewResult(strmsg('-', "MOVED 5061 127.0.4.1:0"), nil)
+					}
+					if cmd.Commands()[1] == "bar" {
+						ordinarySends.Add(1)
+					}
+					return NewResult(strmsg('+', "OK"), nil)
+				})
+				timeout := 350 * time.Millisecond
+				if heals {
+					timeout = time.Second
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				var results []RedisResult
+				if cached {
+					results = c.DoMultiCache(ctx, CT(c.B().Get().Key("a").Cache(), time.Second), CT(c.B().Get().Key("bar").Cache(), time.Second))
+				} else {
+					results = c.DoMulti(ctx, c.B().Get().Key("a").Build(), c.B().Get().Key("bar").Build())
+				}
+				if heals {
+					if err := results[0].Error(); err != nil {
+						t.Fatal(err)
+					}
+				} else if !errors.Is(results[0].Error(), context.DeadlineExceeded) {
+					t.Fatalf("missing route: %v", results[0].Error())
+				}
+				if err := results[1].Error(); err != nil {
+					t.Fatalf("ordinary redirect: %v", err)
+				}
+				if n := oldSends.Load(); n != 1 {
+					t.Fatalf("resent to old node %d times while the route was missing", n)
+				}
+				if n := ordinarySends.Load(); n != 1 {
+					t.Fatalf("ordinary redirected command sent %d times", n)
+				}
+			})
+		}
 	}
 }
