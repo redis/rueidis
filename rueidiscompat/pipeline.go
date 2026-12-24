@@ -146,6 +146,12 @@ func (c *Pipeline) Del(ctx context.Context, keys ...string) *IntCmd {
 	return ret
 }
 
+func (c *Pipeline) DelExArgs(ctx context.Context, key string, a DelExArgs) *IntCmd {
+	ret := c.comp.DelExArgs(ctx, key, a)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
 func (c *Pipeline) Unlink(ctx context.Context, keys ...string) *IntCmd {
 	ret := c.comp.Unlink(ctx, keys...)
 	c.rets = append(c.rets, ret)
@@ -414,6 +420,18 @@ func (c *Pipeline) IncrByFloat(ctx context.Context, key string, value float64) *
 	return ret
 }
 
+func (c *Pipeline) IncrEXInt(ctx context.Context, key string, a IncrEXIntArgs) *IncrEXIntCmd {
+	ret := c.comp.IncrEXInt(ctx, key, a)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) IncrEXFloat(ctx context.Context, key string, a IncrEXFloatArgs) *IncrEXFloatCmd {
+	ret := c.comp.IncrEXFloat(ctx, key, a)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
 func (c *Pipeline) MGet(ctx context.Context, keys ...string) *SliceCmd {
 	ret := c.comp.MGet(ctx, keys...)
 	c.rets = append(c.rets, ret)
@@ -470,6 +488,18 @@ func (c *Pipeline) SetIFEQ(ctx context.Context, key string, value any, matchValu
 
 func (c *Pipeline) SetIFEQGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd {
 	ret := c.comp.SetIFEQGet(ctx, key, value, matchValue, expiration)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) SetIFNE(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StatusCmd {
+	ret := c.comp.SetIFNE(ctx, key, value, matchValue, expiration)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) SetIFNEGet(ctx context.Context, key string, value any, matchValue any, expiration time.Duration) *StringCmd {
+	ret := c.comp.SetIFNEGet(ctx, key, value, matchValue, expiration)
 	c.rets = append(c.rets, ret)
 	return ret
 }
@@ -1104,6 +1134,12 @@ func (c *Pipeline) XDel(ctx context.Context, stream string, ids ...string) *IntC
 	return ret
 }
 
+func (c *Pipeline) XDelEx(ctx context.Context, stream string, mode string, ids ...string) *SliceCmd {
+	ret := c.comp.XDelEx(ctx, stream, mode, ids...)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
 func (c *Pipeline) XLen(ctx context.Context, stream string) *IntCmd {
 	ret := c.comp.XLen(ctx, stream)
 	c.rets = append(c.rets, ret)
@@ -1190,6 +1226,12 @@ func (c *Pipeline) XReadGroup(ctx context.Context, a XReadGroupArgs) *XStreamSli
 
 func (c *Pipeline) XAck(ctx context.Context, stream, group string, ids ...string) *IntCmd {
 	ret := c.comp.XAck(ctx, stream, group, ids...)
+	c.rets = append(c.rets, ret)
+	return ret
+}
+
+func (c *Pipeline) XAckDel(ctx context.Context, stream, group, mode string, ids ...string) *SliceCmd {
+	ret := c.comp.XAckDel(ctx, stream, group, mode, ids...)
 	c.rets = append(c.rets, ret)
 	return ret
 }

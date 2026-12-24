@@ -2828,3 +2828,148 @@ func TestCacheMarshalAllocs(t *testing.T) {
 		t.Fatalf("CacheMarshal allocated %v times with a large enough buffer", n)
 	}
 }
+
+func TestAsXReadStreams(t *testing.T) {
+	entry1 := RedisMessage{typ: typeArray}
+	entry1.setValues([]RedisMessage{
+		strmsg(typeBlobString, "1-0"),
+		func() RedisMessage {
+			fv := RedisMessage{typ: typeArray}
+			fv.setValues([]RedisMessage{strmsg(typeBlobString, "k"), strmsg(typeBlobString, "v1")})
+			return fv
+		}(),
+	})
+	entry2 := RedisMessage{typ: typeArray}
+	entry2.setValues([]RedisMessage{
+		strmsg(typeBlobString, "2-0"),
+		func() RedisMessage {
+			fv := RedisMessage{typ: typeArray}
+			fv.setValues([]RedisMessage{strmsg(typeBlobString, "k"), strmsg(typeBlobString, "v2")})
+			return fv
+		}(),
+	})
+	list1 := RedisMessage{typ: typeArray}
+	list1.setValues([]RedisMessage{entry1})
+	list2 := RedisMessage{typ: typeArray}
+	list2.setValues([]RedisMessage{entry2})
+
+	want := []XReadStream{
+		{Stream: "s", Messages: []XRangeEntry{{ID: "1-0", FieldValues: map[string]string{"k": "v1"}}}},
+		{Stream: "s", Messages: []XRangeEntry{{ID: "2-0", FieldValues: map[string]string{"k": "v2"}}}},
+	}
+
+	t.Run("RESP3 map preserves duplicate streams and order", func(t *testing.T) {
+		m := RedisMessage{typ: typeMap}
+		m.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list1, strmsg(typeBlobString, "s"), list2})
+		got, err := (RedisResult{val: m}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("RESP2 array preserves duplicate streams and order", func(t *testing.T) {
+		p1 := RedisMessage{typ: typeArray}
+		p1.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list1})
+		p2 := RedisMessage{typ: typeArray}
+		p2.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list2})
+		m := RedisMessage{typ: typeArray}
+		m.setValues([]RedisMessage{p1, p2})
+		got, err := (RedisResult{val: m}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("empty map, empty array, and deleted entry", func(t *testing.T) {
+		emptyMap := RedisMessage{typ: typeMap}
+		got, err := (RedisResult{val: emptyMap}).AsXReadStreams()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty map: got (%+v, %v), want empty slice", got, err)
+		}
+
+		emptyArr := RedisMessage{typ: typeArray}
+		got, err = (RedisResult{val: emptyArr}).AsXReadStreams()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty array: got (%+v, %v), want empty slice", got, err)
+		}
+
+		deletedEntry := RedisMessage{typ: typeArray}
+		deletedEntry.setValues([]RedisMessage{strmsg(typeBlobString, "3-0"), {typ: typeNull}})
+		delList := RedisMessage{typ: typeArray}
+		delList.setValues([]RedisMessage{deletedEntry})
+		delMap := RedisMessage{typ: typeMap}
+		delMap.setValues([]RedisMessage{strmsg(typeBlobString, "s"), delList})
+		got, err = (RedisResult{val: delMap}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("deleted entry: unexpected err: %v", err)
+		}
+		wantDel := []XReadStream{{Stream: "s", Messages: []XRangeEntry{{ID: "3-0", FieldValues: nil}}}}
+		if !reflect.DeepEqual(got, wantDel) {
+			t.Fatalf("deleted entry: got %+v, want %+v", got, wantDel)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		if _, err := (RedisResult{err: errors.New("boom")}).AsXReadStreams(); err == nil {
+			t.Fatal("expected result error")
+		}
+		if _, err := (&RedisMessage{typ: typeNull}).AsXReadStreams(); !IsRedisNil(err) {
+			t.Fatalf("expected Nil, got %v", err)
+		}
+		if _, err := (&RedisMessage{typ: typeSimpleString}).AsXReadStreams(); err == nil {
+			t.Fatal("expected parse error for non-map/array")
+		}
+		odd := RedisMessage{typ: typeMap}
+		odd.setValues([]RedisMessage{strmsg(typeBlobString, "s")})
+		if _, err := odd.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for odd map elements")
+		}
+		badItem := RedisMessage{typ: typeArray}
+		badItem.setValues([]RedisMessage{strmsg(typeBlobString, "s")})
+		outer := RedisMessage{typ: typeArray}
+		outer.setValues([]RedisMessage{badItem})
+		if _, err := outer.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP2 item")
+		}
+		badMapKey := RedisMessage{typ: typeMap}
+		badMapKey.setValues([]RedisMessage{{typ: typeInteger, intlen: 1}, list1})
+		if _, err := badMapKey.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-string RESP3 stream key")
+		}
+		badMapRange := RedisMessage{typ: typeMap}
+		badMapRange.setValues([]RedisMessage{strmsg(typeBlobString, "s"), strmsg(typeSimpleString, "bad")})
+		if _, err := badMapRange.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP3 stream entries")
+		}
+		nonArrayElem := RedisMessage{typ: typeArray}
+		nonArrayElem.setValues([]RedisMessage{strmsg(typeBlobString, "not-an-array")})
+		if _, err := nonArrayElem.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-array RESP2 item")
+		}
+		errElem := RedisMessage{typ: typeArray}
+		errElem.setValues([]RedisMessage{strmsg(typeSimpleErr, "ERR inner")})
+		if _, err := errElem.AsXReadStreams(); err == nil || !strings.Contains(err.Error(), "inner") {
+			t.Fatalf("expected inner RedisError, got %v", err)
+		}
+		badArrKeyPair := RedisMessage{typ: typeArray}
+		badArrKeyPair.setValues([]RedisMessage{{typ: typeInteger, intlen: 1}, list1})
+		badArrKeyOuter := RedisMessage{typ: typeArray}
+		badArrKeyOuter.setValues([]RedisMessage{badArrKeyPair})
+		if _, err := badArrKeyOuter.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-string RESP2 stream key")
+		}
+		badArrPair := RedisMessage{typ: typeArray}
+		badArrPair.setValues([]RedisMessage{strmsg(typeBlobString, "s"), strmsg(typeSimpleString, "bad")})
+		badArrOuter := RedisMessage{typ: typeArray}
+		badArrOuter.setValues([]RedisMessage{badArrPair})
+		if _, err := badArrOuter.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP2 stream entries")
+		}
+	})
+}

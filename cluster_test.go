@@ -9113,6 +9113,12 @@ func TestClusterClientConnLifetime(t *testing.T) {
 		}
 	})
 
+	t.Run("DoMulti ConnLifetime with leading MULTI", func(t *testing.T) {
+		client, m := setup()
+		t.Cleanup(client.Close)
+		testDoMultiConnLifetimeLeadingMulti(t, client, m)
+	})
+
 	t.Run("DoMulti ConnLifetime Transaction Block", func(t *testing.T) {
 		client, m := setup()
 		var (
