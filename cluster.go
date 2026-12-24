@@ -41,8 +41,6 @@ type clusterClient struct {
 	cmd          Builder
 	retry        bool
 	hasLftm      bool
-
-	droppedSlotsWait time.Duration // how long a refresh keeps routes that every reply drops
 }
 
 // NOTE: connrole and conn must be initialized at the same time
@@ -66,8 +64,6 @@ func newClusterClient(opt *ClientOption, connFn connFn, retryer retryHandler) (*
 		retryHandler: retryer,
 		stopCh:       make(chan struct{}),
 		hasLftm:      opt.ConnLifetime > 0,
-
-		droppedSlotsWait: defaultDroppedSlotsWait,
 	}
 
 	if opt.ReplicaOnly && opt.SendToReplicas != nil {
@@ -235,33 +231,22 @@ func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clustersl
 	if !useShards {
 		return clusterslots{reply: c.Do(ctx, cmds.SlotCmd), addr: c.Addr()}
 	}
-	return clusterslots{reply: c.Do(ctx, cmds.ShardsCmd), addr: c.Addr(), useShards: true}
+	reply := c.Do(ctx, cmds.ShardsCmd)
+	if reply.Error() == nil && ambiguousShards(reply.val) {
+		// SHARDS can list both the old and promoted primaries before demotion
+		// propagates. SLOTS on this same node already identifies the owner.
+		return clusterslots{reply: c.Do(ctx, cmds.SlotCmd), addr: c.Addr()}
+	}
+	return clusterslots{reply: reply, addr: c.Addr(), useShards: true}
 }
 
 func (c *clusterClient) _refresh() (err error) {
 	batchDelay := c.clusterRefreshBatchDelay()
-	var groups map[string]group
-	var replicaGroups []group
-	deadline := time.Now().Add(c.droppedSlotsWait)
-	for {
-		result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
-		if err != nil {
-			return err
-		}
-		groups, replicaGroups = result.parse(c.opt.TLSConfig != nil)
-		// During a manual failover a shard can drop out of every node's reply for seconds.
-		// While a reply drops routed slots, keep the current routes and refresh again, up to droppedSlotsWait.
-		if !c.dropsRoutedSlots(groups, replicaGroups) || !time.Now().Before(deadline) {
-			break
-		}
-		timer := time.NewTimer(noSlotRetryInterval)
-		select {
-		case <-timer.C:
-		case <-c.stopCh:
-			timer.Stop()
-			return ErrClosing
-		}
+	result, err := c.refreshConns(c.clusterRefreshConns(), batchDelay)
+	if err != nil {
+		return err
 	}
+	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
@@ -403,6 +388,33 @@ func (c *clusterClient) _refresh() (err error) {
 	var replaced map[conn]conn
 
 	c.mu.Lock()
+	// Only retain routes whose advertised owner has an unknown endpoint.
+	// Other shards, including ones with no online primary, update immediately.
+	retained := make(map[conn]struct{})
+	for _, slots := range unknownOwnerSlots(result) {
+		for i := max(slots[0], 0); i <= slots[1] && i < 16384; i++ {
+			if wslots[i] == nil && c.wslots[i] != nil {
+				wslots[i] = c.wslots[i]
+				retained[wslots[i]] = struct{}{}
+			}
+			if c.rslots != nil && (rslots == nil || len(rslots[i]) == 0) {
+				if rslots == nil {
+					rslots = make([][]NodeInfo, 16384)
+				}
+				rslots[i] = c.rslots[i]
+				for _, node := range rslots[i] {
+					retained[node.conn] = struct{}{}
+				}
+			}
+		}
+	}
+	for addr, cc := range c.conns {
+		if _, ok := retained[cc.conn]; ok {
+			if _, replaced := conns[addr]; !replaced {
+				conns[addr] = cc
+			}
+		}
+	}
 	// redirectOrNew may have changed c.conns while the lock was released above.
 	// Reconcile here, otherwise the conns it added are dropped without being closed.
 	for addr, cc := range c.conns {
@@ -543,6 +555,65 @@ func parseEndpoint(fallback, endpoint string, port int64) string {
 		return ""
 	}
 	return net.JoinHostPort(endpoint, strconv.FormatInt(port, 10))
+}
+
+// topologyField reads the alternating key/value representation without allocating a map.
+func topologyField(v RedisMessage, key string) RedisMessage {
+	fields := v.values()
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i].string() == key {
+			return fields[i+1]
+		}
+	}
+	return RedisMessage{}
+}
+
+func ambiguousShards(reply RedisMessage) bool {
+	for _, shard := range reply.values() {
+		primary, online := 0, 0
+		shardNodes, slots := topologyField(shard, "nodes"), topologyField(shard, "slots")
+		for _, node := range shardNodes.values() {
+			role, health := topologyField(node, "role"), topologyField(node, "health")
+			if role.string() == "master" {
+				primary++
+				if health.string() == "online" {
+					online++
+				}
+			}
+		}
+		if online > 1 || (primary > 1 && len(slots.values()) == 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func unknownOwnerSlots(reply clusterslots) (ranges [][2]int64) {
+	for _, entry := range reply.reply.val.values() {
+		if !reply.useShards {
+			v := entry.values()
+			if len(v) >= 3 {
+				owner := v[2].values()
+				if len(owner) >= 2 && owner[0].string() == "?" {
+					ranges = append(ranges, [2]int64{v[0].intlen, v[1].intlen})
+				}
+			}
+			continue
+		}
+		shardNodes := topologyField(entry, "nodes")
+		for _, node := range shardNodes.values() {
+			role, endpoint := topologyField(node, "role"), topologyField(node, "endpoint")
+			if role.string() == "master" && endpoint.string() == "?" {
+				shardSlots := topologyField(entry, "slots")
+				slots := shardSlots.values()
+				for i := 0; i+1 < len(slots); i += 2 {
+					ranges = append(ranges, [2]int64{slots[i].intlen, slots[i+1].intlen})
+				}
+				break
+			}
+		}
+	}
+	return ranges
 }
 
 // parseSlots - map redis slots for each redis nodes/addresses
@@ -706,10 +777,6 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 // noSlotRetryInterval is the pause between topology refreshes while waiting for a primary.
 const noSlotRetryInterval = 100 * time.Millisecond
 
-// defaultDroppedSlotsWait bounds how long a refresh waits for dropped slots to come back.
-// The longest drop measured during CLUSTER FAILOVER (Redis 8.4, cluster-node-timeout 5s) was 3.1s.
-const defaultDroppedSlotsWait = 10 * time.Second
-
 // waitForPrimary pauses before the next refresh when every slot without a route belongs to a
 // shard that has no online primary yet. Nothing has been sent at this point.
 func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, slots ...uint16) error {
@@ -738,32 +805,6 @@ func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, 
 		return ErrClosing
 	}
 	return nil
-}
-
-// dropsRoutedSlots reports whether a slot with a primary today is advertised by none of the groups.
-func (c *clusterClient) dropsRoutedSlots(groups map[string]group, replicaGroups []group) bool {
-	var advertised [16384]bool
-	mark := func(g group) {
-		for _, r := range g.slots {
-			for i := max(r[0], 0); i <= r[1] && i < 16384; i++ {
-				advertised[i] = true
-			}
-		}
-	}
-	for _, g := range groups {
-		mark(g)
-	}
-	for _, g := range replicaGroups {
-		mark(g)
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for i := range c.wslots {
-		if c.wslots[i] != nil && !advertised[i] {
-			return true
-		}
-	}
-	return false
 }
 
 // unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
