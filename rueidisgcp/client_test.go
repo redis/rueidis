@@ -153,6 +153,46 @@ func TestResolveClientOption_CallerValuesWin(t *testing.T) {
 	}
 }
 
+// The three refresh defaults are set only if the caller set none of them, and other
+// ClusterOption fields don't affect this. Before, setting MaxMovedRedirections also
+// turned off the periodic refresh and the refresh through the discovery endpoint.
+func TestResolveClientOption_ClusterDefaultsWithOtherFields(t *testing.T) {
+	defaults := rueidis.ClusterOption{
+		ShardsRefreshInterval:    defaultShardsRefreshInterval,
+		PreferInitAddressRefresh: true,
+		PreferClusterShards:      true,
+	}
+	withMoved := defaults
+	withMoved.MaxMovedRedirections = 3
+	for _, tc := range []struct {
+		name   string
+		in     rueidis.ClusterOption
+		expect rueidis.ClusterOption
+	}{
+		{"nothing set", rueidis.ClusterOption{}, defaults},
+		{"MaxMovedRedirections set", rueidis.ClusterOption{MaxMovedRedirections: 3}, withMoved},
+		{"ShardsRefreshInterval set", rueidis.ClusterOption{ShardsRefreshInterval: time.Minute},
+			rueidis.ClusterOption{ShardsRefreshInterval: time.Minute}},
+		{"PreferInitAddressRefresh set", rueidis.ClusterOption{PreferInitAddressRefresh: true},
+			rueidis.ClusterOption{PreferInitAddressRefresh: true}},
+		{"PreferClusterShards and MaxMovedRedirections set", rueidis.ClusterOption{PreferClusterShards: true, MaxMovedRedirections: 3},
+			rueidis.ClusterOption{PreferClusterShards: true, MaxMovedRedirections: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt, err := ResolveClientOption(context.Background(), rueidis.ClientOption{
+				InitAddress:   []string{"10.0.0.15:6379"},
+				ClusterOption: tc.in,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opt.ClusterOption != tc.expect {
+				t.Errorf("ClusterOption = %+v, want %+v", opt.ClusterOption, tc.expect)
+			}
+		})
+	}
+}
+
 // Credentials set on the ClientOption are used as is; next to an IAM option they are an
 // error.
 func TestResolveClientOption_CallerCredentials(t *testing.T) {
@@ -352,12 +392,13 @@ func TestNewClient_ConnectsWithoutAuth(t *testing.T) {
 }
 
 // fakeValkey is a minimal RESP3 server for the NewClient tests. It answers HELLO with the
-// server information rueidis reads and every other command with +OK, and records the
-// commands it receives.
+// server information rueidis reads and every other command with +OK, or every command
+// with errReply when it is set, and records the commands it receives.
 type fakeValkey struct {
-	ln   net.Listener
-	mu   sync.Mutex
-	cmds [][]string
+	ln       net.Listener
+	mu       sync.Mutex
+	cmds     [][]string
+	errReply string
 }
 
 // newFakeValkey starts a fakeValkey on loopback; it stops when the test ends.
@@ -387,6 +428,14 @@ func (f *fakeValkey) command(name string) []string {
 	return nil
 }
 
+// setErrReply makes the server answer every command with errReply, such as
+// "ERR no replicas found", or normally if errReply is empty.
+func (f *fakeValkey) setErrReply(errReply string) {
+	f.mu.Lock()
+	f.errReply = errReply
+	f.mu.Unlock()
+}
+
 func (f *fakeValkey) serve() {
 	for {
 		c, err := f.ln.Accept()
@@ -410,9 +459,13 @@ func (f *fakeValkey) handle(c net.Conn) {
 		}
 		f.mu.Lock()
 		f.cmds = append(f.cmds, args)
+		errReply := f.errReply
 		f.mu.Unlock()
 		reply := "+OK\r\n"
-		if strings.EqualFold(args[0], "HELLO") {
+		switch {
+		case errReply != "":
+			reply = "-" + errReply + "\r\n"
+		case strings.EqualFold(args[0], "HELLO"):
 			reply = helloReply
 		}
 		if _, err := io.WriteString(c, reply); err != nil {

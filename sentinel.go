@@ -154,21 +154,20 @@ retry:
 		var ml []Completed
 	recover:
 		ml = ml[:0]
-		var txIdx int // check transaction block, if zero, then not in transaction
+		txIdx := -1 // -1 means no open transaction.
 		for i, resp := range resps.s {
 			if resp.NonRedisError() == errConnExpired {
-				if txIdx > 0 {
+				if txIdx >= 0 {
 					ml = multi[txIdx:]
 				} else {
 					ml = multi[i:]
 				}
 				break
 			}
-			// if no error, then check if transaction block
-			if isMulti(multi[i]) {
+			if isMulti(multi[i]) && resp.Error() == nil {
 				txIdx = i
-			} else if isExec(multi[i]) {
-				txIdx = 0
+			} else if txIdx >= 0 && endsTransaction(multi[i], resp) {
+				txIdx = -1
 			}
 		}
 		if len(ml) > 0 {
@@ -880,6 +879,12 @@ func newSentinelOpt(opt *ClientOption) *ClientOption {
 	o.Password = o.Sentinel.Password
 	o.ClientName = o.Sentinel.ClientName
 	o.Dialer = o.Sentinel.Dialer
+	if o.Dialer.Timeout == 0 {
+		o.Dialer.Timeout = DefaultDialTimeout
+	}
+	if o.Dialer.KeepAlive == 0 {
+		o.Dialer.KeepAlive = DefaultTCPKeepAlive
+	}
 	o.TLSConfig = o.Sentinel.TLSConfig
 	o.SelectDB = 0 // https://github.com/redis/rueidis/issues/138
 	return &o

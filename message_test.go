@@ -157,6 +157,34 @@ func TestIsRedisBusyGroup(t *testing.T) {
 	}
 }
 
+func TestIsRedisNoPerm(t *testing.T) {
+	for _, c := range []struct {
+		msg  string
+		want bool
+	}{
+		{msg: "NOPERM User default has no permissions to run the 'config|set' command", want: true},
+		{msg: "NOPERM this user has no permissions to run the 'bgsave' command", want: true},
+		{msg: "NOPERM No permissions to access a key", want: true},
+		{msg: "NOAUTH Authentication required.", want: false}, // shares the "NO" prefix
+		{msg: "ERR unknown command 'CONFIG', with args beginning with: 'SET'", want: false},
+		{msg: "BUSYGROUP Consumer Group name already exists", want: false},
+	} {
+		e := RedisError(strmsg('-', c.msg))
+		if got := e.IsNoPerm(); got != c.want {
+			t.Errorf("IsNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+		if got := IsRedisNoPerm(&e); got != c.want {
+			t.Errorf("IsRedisNoPerm(%q) = %v, want %v", c.msg, got, c.want)
+		}
+	}
+	noPerm := RedisError(strmsg('-', "NOPERM User default has no permissions to run the 'save' command"))
+	for _, err := range []error{nil, Nil, errors.New("NOPERM"), wrapped{msg: "wrapped", err: &noPerm}} {
+		if IsRedisNoPerm(err) {
+			t.Errorf("IsRedisNoPerm(%v) = true, want false", err)
+		}
+	}
+}
+
 //gocyclo:ignore
 func TestRedisResult(t *testing.T) {
 	//Add erroneous type
@@ -1704,6 +1732,37 @@ func TestRedisMessage(t *testing.T) {
 		}
 	})
 
+	t.Run("Integer map keys", func(t *testing.T) {
+		// The histogram_usec map in a LATENCY HISTOGRAM reply has integer keys.
+		histogram := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, {typ: ':', intlen: 2},
+			{typ: ':', intlen: 4}, {typ: ':', intlen: 27},
+			{typ: ':', intlen: 8}, {typ: ':', intlen: 32},
+		})
+
+		if val, err := histogram.ToAny(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]any{"1": int64(2), "4": int64(27), "8": int64(32)}, val) {
+			t.Fatalf("unexpected ToAny value: %v", val)
+		}
+
+		if val, err := histogram.AsIntMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]int64{"1": 2, "4": 27, "8": 32}, val) {
+			t.Fatalf("unexpected AsIntMap value: %v", val)
+		}
+
+		names := slicemsg('%', []RedisMessage{
+			{typ: ':', intlen: 1}, strmsg('+', "one"),
+			{typ: ':', intlen: -2}, strmsg('+', "minus two"),
+		})
+		if val, err := names.AsStrMap(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		} else if !reflect.DeepEqual(map[string]string{"1": "one", "-2": "minus two"}, val) {
+			t.Fatalf("unexpected AsStrMap value: %v", val)
+		}
+	})
+
 	t.Run("AsXRangeEntry - no range id", func(t *testing.T) {
 		if _, err := (&RedisMessage{typ: '_'}).AsXRangeEntry(); err == nil {
 			t.Fatal("AsXRangeEntry did not fail as expected")
@@ -2768,4 +2827,149 @@ func TestCacheMarshalAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { m.CacheMarshal(buf) }); n != 0 {
 		t.Fatalf("CacheMarshal allocated %v times with a large enough buffer", n)
 	}
+}
+
+func TestAsXReadStreams(t *testing.T) {
+	entry1 := RedisMessage{typ: typeArray}
+	entry1.setValues([]RedisMessage{
+		strmsg(typeBlobString, "1-0"),
+		func() RedisMessage {
+			fv := RedisMessage{typ: typeArray}
+			fv.setValues([]RedisMessage{strmsg(typeBlobString, "k"), strmsg(typeBlobString, "v1")})
+			return fv
+		}(),
+	})
+	entry2 := RedisMessage{typ: typeArray}
+	entry2.setValues([]RedisMessage{
+		strmsg(typeBlobString, "2-0"),
+		func() RedisMessage {
+			fv := RedisMessage{typ: typeArray}
+			fv.setValues([]RedisMessage{strmsg(typeBlobString, "k"), strmsg(typeBlobString, "v2")})
+			return fv
+		}(),
+	})
+	list1 := RedisMessage{typ: typeArray}
+	list1.setValues([]RedisMessage{entry1})
+	list2 := RedisMessage{typ: typeArray}
+	list2.setValues([]RedisMessage{entry2})
+
+	want := []XReadStream{
+		{Stream: "s", Messages: []XRangeEntry{{ID: "1-0", FieldValues: map[string]string{"k": "v1"}}}},
+		{Stream: "s", Messages: []XRangeEntry{{ID: "2-0", FieldValues: map[string]string{"k": "v2"}}}},
+	}
+
+	t.Run("RESP3 map preserves duplicate streams and order", func(t *testing.T) {
+		m := RedisMessage{typ: typeMap}
+		m.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list1, strmsg(typeBlobString, "s"), list2})
+		got, err := (RedisResult{val: m}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("RESP2 array preserves duplicate streams and order", func(t *testing.T) {
+		p1 := RedisMessage{typ: typeArray}
+		p1.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list1})
+		p2 := RedisMessage{typ: typeArray}
+		p2.setValues([]RedisMessage{strmsg(typeBlobString, "s"), list2})
+		m := RedisMessage{typ: typeArray}
+		m.setValues([]RedisMessage{p1, p2})
+		got, err := (RedisResult{val: m}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("empty map, empty array, and deleted entry", func(t *testing.T) {
+		emptyMap := RedisMessage{typ: typeMap}
+		got, err := (RedisResult{val: emptyMap}).AsXReadStreams()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty map: got (%+v, %v), want empty slice", got, err)
+		}
+
+		emptyArr := RedisMessage{typ: typeArray}
+		got, err = (RedisResult{val: emptyArr}).AsXReadStreams()
+		if err != nil || len(got) != 0 {
+			t.Fatalf("empty array: got (%+v, %v), want empty slice", got, err)
+		}
+
+		deletedEntry := RedisMessage{typ: typeArray}
+		deletedEntry.setValues([]RedisMessage{strmsg(typeBlobString, "3-0"), {typ: typeNull}})
+		delList := RedisMessage{typ: typeArray}
+		delList.setValues([]RedisMessage{deletedEntry})
+		delMap := RedisMessage{typ: typeMap}
+		delMap.setValues([]RedisMessage{strmsg(typeBlobString, "s"), delList})
+		got, err = (RedisResult{val: delMap}).AsXReadStreams()
+		if err != nil {
+			t.Fatalf("deleted entry: unexpected err: %v", err)
+		}
+		wantDel := []XReadStream{{Stream: "s", Messages: []XRangeEntry{{ID: "3-0", FieldValues: nil}}}}
+		if !reflect.DeepEqual(got, wantDel) {
+			t.Fatalf("deleted entry: got %+v, want %+v", got, wantDel)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		if _, err := (RedisResult{err: errors.New("boom")}).AsXReadStreams(); err == nil {
+			t.Fatal("expected result error")
+		}
+		if _, err := (&RedisMessage{typ: typeNull}).AsXReadStreams(); !IsRedisNil(err) {
+			t.Fatalf("expected Nil, got %v", err)
+		}
+		if _, err := (&RedisMessage{typ: typeSimpleString}).AsXReadStreams(); err == nil {
+			t.Fatal("expected parse error for non-map/array")
+		}
+		odd := RedisMessage{typ: typeMap}
+		odd.setValues([]RedisMessage{strmsg(typeBlobString, "s")})
+		if _, err := odd.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for odd map elements")
+		}
+		badItem := RedisMessage{typ: typeArray}
+		badItem.setValues([]RedisMessage{strmsg(typeBlobString, "s")})
+		outer := RedisMessage{typ: typeArray}
+		outer.setValues([]RedisMessage{badItem})
+		if _, err := outer.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP2 item")
+		}
+		badMapKey := RedisMessage{typ: typeMap}
+		badMapKey.setValues([]RedisMessage{{typ: typeInteger, intlen: 1}, list1})
+		if _, err := badMapKey.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-string RESP3 stream key")
+		}
+		badMapRange := RedisMessage{typ: typeMap}
+		badMapRange.setValues([]RedisMessage{strmsg(typeBlobString, "s"), strmsg(typeSimpleString, "bad")})
+		if _, err := badMapRange.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP3 stream entries")
+		}
+		nonArrayElem := RedisMessage{typ: typeArray}
+		nonArrayElem.setValues([]RedisMessage{strmsg(typeBlobString, "not-an-array")})
+		if _, err := nonArrayElem.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-array RESP2 item")
+		}
+		errElem := RedisMessage{typ: typeArray}
+		errElem.setValues([]RedisMessage{strmsg(typeSimpleErr, "ERR inner")})
+		if _, err := errElem.AsXReadStreams(); err == nil || !strings.Contains(err.Error(), "inner") {
+			t.Fatalf("expected inner RedisError, got %v", err)
+		}
+		badArrKeyPair := RedisMessage{typ: typeArray}
+		badArrKeyPair.setValues([]RedisMessage{{typ: typeInteger, intlen: 1}, list1})
+		badArrKeyOuter := RedisMessage{typ: typeArray}
+		badArrKeyOuter.setValues([]RedisMessage{badArrKeyPair})
+		if _, err := badArrKeyOuter.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for non-string RESP2 stream key")
+		}
+		badArrPair := RedisMessage{typ: typeArray}
+		badArrPair.setValues([]RedisMessage{strmsg(typeBlobString, "s"), strmsg(typeSimpleString, "bad")})
+		badArrOuter := RedisMessage{typ: typeArray}
+		badArrOuter.setValues([]RedisMessage{badArrPair})
+		if _, err := badArrOuter.AsXReadStreams(); err == nil {
+			t.Fatal("expected error for malformed RESP2 stream entries")
+		}
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -142,10 +143,12 @@ func testWithClient(t *testing.T, client rueidis.Client, exp *tracetest.InMemory
 	client.DoMulti(ctx, client.B().Set().Key("key").Value("val").Build(), client.B().Set().Key("key").Value("val").Build())
 	validateTrace(t, exp, "SET SET", codes.Ok)
 
-	client.DoStream(ctx, client.B().Set().Key("key").Value("val").Build())
+	stream := client.DoStream(ctx, client.B().Set().Key("key").Value("val").Build())
+	drainStream(t, stream)
 	validateTrace(t, exp, "SET", codes.Ok)
 
-	client.DoMultiStream(ctx, client.B().Set().Key("key").Value("val").Build(), client.B().Set().Key("key").Value("val").Build())
+	stream = client.DoMultiStream(ctx, client.B().Set().Key("key").Value("val").Build(), client.B().Set().Key("key").Value("val").Build())
+	drainStream(t, stream)
 	validateTrace(t, exp, "SET SET", codes.Ok)
 
 	// first DoCache
@@ -283,7 +286,9 @@ func testWithClient(t *testing.T, client rueidis.Client, exp *tracetest.InMemory
 	validateMetrics(t, metrics, "rueidis_command_errors", 6)
 
 	validateMetricNumDataPoints(t, metrics, "rueidis_command_errors", 1)
-	validateMetricNumDataPoints(t, metrics, "rueidis_command_duration_seconds", 1)
+	validateMetricNumDataPoints(t, metrics, "rueidis_command_duration_seconds", 3)
+	validateMetricHasDataPointWithAttribute(t, metrics, "rueidis_command_duration_seconds", cacheSource.String("remote"))
+	validateMetricHasDataPointWithAttribute(t, metrics, "rueidis_command_duration_seconds", cacheSource.String("local"))
 
 	duration := float64HistogramMetric(metrics, "rueidis_command_duration_seconds")
 	if duration == 0 {
@@ -292,6 +297,19 @@ func testWithClient(t *testing.T, client rueidis.Client, exp *tracetest.InMemory
 
 	validateMetricHasNoAttribute(t, metrics, "rueidis_command_errors", "operation")
 	validateMetricHasNoAttribute(t, metrics, "rueidis_command_duration_seconds", "operation")
+}
+
+// drainStream reads all pending responses of a result stream.
+// It guarantees that the commands behind the stream have been
+// fully processed by the server, so they cannot race with
+// client-side cache tracking established by later commands.
+func drainStream(t *testing.T, s rueidis.RedisResultStream) {
+	t.Helper()
+	for s.HasNext() {
+		if _, err := s.WriteTo(io.Discard); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	}
 }
 
 func validateTrace(t *testing.T, exp *tracetest.InMemoryExporter, op string, code codes.Code) {
@@ -524,6 +542,28 @@ func validateMetricNumDataPoints(t *testing.T, metrics metricdata.ResourceMetric
 	}
 }
 
+func validateMetricHasDataPointWithAttribute(t *testing.T, metrics metricdata.ResourceMetrics, name string, expected attribute.KeyValue) {
+	t.Helper()
+
+	switch data := findMetric(metrics, name).(type) {
+	case metricdata.Sum[int64]:
+		for _, dp := range data.DataPoints {
+			if v, ok := dp.Attributes.Value(expected.Key); ok && v == expected.Value {
+				return
+			}
+		}
+	case metricdata.Histogram[float64]:
+		for _, dp := range data.DataPoints {
+			if v, ok := dp.Attributes.Value(expected.Key); ok && v == expected.Value {
+				return
+			}
+		}
+	default:
+		t.Fatalf("unexpected metric type for %v: %T", name, data)
+	}
+	t.Fatalf("metric %v has no data point with attribute %v", name, expected)
+}
+
 func ExampleWithClient_openTelemetry() {
 	client, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{"127.0.0.1:6379"}})
 	if err != nil {
@@ -539,17 +579,17 @@ func Benchmark_recordDuration(b *testing.B) {
 		metricapi.WithAttributeSet(attribute.NewSet(attribute.String("key", "val"))),
 	}
 
-	b.Run("without_extra_opts", func(b *testing.B) {
+	b.Run("base_opts_only", func(b *testing.B) {
 		metrics := &commandMetrics{
 			duration:   noop.Float64Histogram{},
 			recordOpts: recordOpts,
 		}
 
 		for b.Loop() {
-			metrics.recordDuration(b.Context(), "GET", startTime)
+			metrics.recordDuration(b.Context(), "GET", startTime, &metrics.recordOpts)
 		}
 	})
-	b.Run("with_extra_opts", func(b *testing.B) {
+	b.Run("with_op_and_labeler", func(b *testing.B) {
 		ctx := b.Context()
 		labeler, _ := LabelerFromContext(ctx)
 		labeler.Add(attribute.String("ctx_key", "ctx_val"))
@@ -562,7 +602,7 @@ func Benchmark_recordDuration(b *testing.B) {
 		}
 
 		for b.Loop() {
-			metrics.recordDuration(ctx, "GET", startTime)
+			metrics.recordDuration(ctx, "GET", startTime, &metrics.recordOpts)
 		}
 	})
 }
