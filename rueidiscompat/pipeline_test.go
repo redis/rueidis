@@ -777,8 +777,16 @@ func TestPipeliner(t *testing.T) {
 		p.SetIFEQGet(ctx, "1", 2, 3, time.Second)
 		p.SetArgs(ctx, "1", 2, SetArgs{Mode: "IFEQ", MatchValue: 3})
 		p.XAutoClaimWithDeleted(ctx, XAutoClaimArgs{Stream: "stream", Group: "group", Consumer: "consumer", Start: "-", Count: 2})
+		p.DelExArgs(ctx, "1", DelExArgs{Mode: "IFEQ", MatchValue: "v"})
+		p.IncrEXInt(ctx, "1", IncrEXIntArgs{By: 2, HasBy: true, UBound: 10, HasUBound: true, Saturate: true, Expiration: &ExpirationOption{Mode: EX, Value: 60}, ENX: true})
+		p.IncrEXFloat(ctx, "1", IncrEXFloatArgs{By: 0.5, LBound: 0, HasLBound: true})
+		p.SetIFNE(ctx, "1", 2, 3, time.Second)
+		p.SetIFNEGet(ctx, "1", 2, 3, time.Second)
+		p.SetArgs(ctx, "1", 2, SetArgs{Mode: "IFNE", MatchValue: 3})
+		p.XAckDel(ctx, "stream", "group", "KEEPREF", "1-0", "2-0")
+		p.XDelEx(ctx, "stream", "KEEPREF", "1-0", "2-0")
 
-		if n := len(p.rets); n != 510 {
+		if n := len(p.rets); n != 518 {
 			t.Fatalf("unexpected pipeline calls: %v", n)
 		}
 		for i, cmd := range p.rets {
@@ -786,7 +794,7 @@ func TestPipeliner(t *testing.T) {
 				t.Fatalf("unexpected pipeline placeholder err(%d): %v", i, err)
 			}
 		}
-		if n := len(p.comp.client.(*proxy).cmds); n != 510 {
+		if n := len(p.comp.client.(*proxy).cmds); n != 518 {
 			t.Fatalf("unexpected pipeline commands: %v", n)
 		}
 		var pipeline [][]string
@@ -1336,7 +1344,7 @@ var golden = `[
     ["TS.ADD","1","1","1"],
     ["TS.ADD","1","1","1","RETENTION","20","ENCODING","COMPRESSED","LABELS","Time","Series"],
     ["TS.CREATE","1"],
-    ["TS.CREATE","1","RETENTION","20","ENCODING","UNCOMPRESSED","LABELS","Time","Series"],
+    ["TS.CREATE","1","RETENTION","20","ENCODING","COMPRESSED","LABELS","Time","Series"],
     ["TS.ALTER","1","DUPLICATE_POLICY","MIN"],
     ["TS.CREATERULE","1","1","AGGREGATION","AVG","1"],
     ["TS.CREATERULE","1","1","AGGREGATION","AVG","1","1"],
@@ -1401,5 +1409,13 @@ var golden = `[
     ["SET","1","2","IFEQ","3","EX","1"],
     ["SET","1","2","IFEQ","3","GET","EX","1"],
     ["SET","1","2","IFEQ","3"],
-    ["XAUTOCLAIM","stream","group","consumer","0","-","COUNT","2"]
+    ["XAUTOCLAIM","stream","group","consumer","0","-","COUNT","2"],
+    ["DELEX","1","IFEQ","v"],
+    ["INCREX","1","BYINT","2","UBOUND","10","SATURATE","EX","60","ENX"],
+    ["INCREX","1","BYFLOAT","0.5","LBOUND","0"],
+    ["SET","1","2","IFNE","3","EX","1"],
+    ["SET","1","2","IFNE","3","GET","EX","1"],
+    ["SET","1","2","IFNE","3"],
+    ["XACKDEL","stream","group","KEEPREF","IDS","2","1-0","2-0"],
+    ["XDELEX","stream","KEEPREF","IDS","2","1-0","2-0"]
 ]`

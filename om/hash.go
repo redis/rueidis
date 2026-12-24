@@ -226,12 +226,14 @@ func (r *HashRepository[T]) fromFields(fields map[string]string) (*T, error) {
 var hashSaveScript = rueidis.NewLuaScript(`
 if (ARGV[1] == '')
 then
+  table.remove(ARGV, 1) -- drop the empty ver field name
+  table.remove(ARGV, 1) -- drop the dummy ver value
   local e = (#ARGV % 2 == 1) and table.remove(ARGV) or nil
   if redis.call('HSET',KEYS[1],unpack(ARGV))
   then
     if e then redis.call('PEXPIREAT',KEYS[1],e) end
   end
-  return ARGV[2]
+  return ''
 end
 local v = redis.call('HGET',KEYS[1],ARGV[1])
 if (not v or v == ARGV[2])
