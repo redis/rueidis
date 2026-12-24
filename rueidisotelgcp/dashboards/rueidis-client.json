@@ -1,0 +1,386 @@
+{
+  "displayName": "rueidis client and Memorystore (rueidisotelgcp)",
+  "dashboardFilters": [
+    {
+      "labelKey": "job",
+      "templateVariable": "service",
+      "filterType": "RESOURCE_LABEL",
+      "valueType": "STRING"
+    },
+    {
+      "labelKey": "instance_id",
+      "templateVariable": "memorystore_instance",
+      "filterType": "RESOURCE_LABEL",
+      "valueType": "STRING"
+    }
+  ],
+  "mosaicLayout": {
+    "columns": 48,
+    "tiles": [
+      {
+        "xPos": 0,
+        "yPos": 0,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Server cache hit ratio (Memorystore keyspace hits)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (instance_id) (rate({\"memorystore.googleapis.com/instance/stats/total_keyspace_hits_count\", instance_id=~\"${memorystore_instance.value}\"}[5m])) / (sum by (instance_id) (rate({\"memorystore.googleapis.com/instance/stats/total_keyspace_hits_count\", instance_id=~\"${memorystore_instance.value}\"}[5m])) + (sum by (instance_id) (rate({\"memorystore.googleapis.com/instance/stats/total_keyspace_misses_count\", instance_id=~\"${memorystore_instance.value}\"}[5m])) or sum by (instance_id) (rate({\"memorystore.googleapis.com/instance/stats/total_keyspace_hits_count\", instance_id=~\"${memorystore_instance.value}\"}[5m])) * 0))",
+                  "unitOverride": "10^2.%"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "hit ratio",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 24,
+        "yPos": 0,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Client-side cache hit ratio (DoCache), per service",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "(sum by (job) (rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) or sum by (job) (rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) * 0) / ((sum by (job) (rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) or sum by (job) (rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) * 0) + (sum by (job) (rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_miss{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) or sum by (job) (rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_do_cache_hits{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])) * 0))",
+                  "unitOverride": "10^2.%"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "hit ratio",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 16,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Command latency, all commands",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.5, sum by (le) (rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "p50"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "p95"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.99, sum by (le) (rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "p99"
+              }
+            ],
+            "yAxis": {
+              "label": "latency",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 24,
+        "yPos": 16,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Command latency p99, per command",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.99, sum by (le, operation) (rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_duration_seconds_bucket{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "latency",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 32,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Commands per second, per command",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (operation) (rate(rueidis_command_duration_seconds_count{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_duration_seconds_count{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m]))",
+                  "unitOverride": "1/s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "commands/s",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 24,
+        "yPos": 32,
+        "width": 24,
+        "height": 16,
+        "widget": {
+          "title": "Command errors per second, per command (a nil reply isn't an error)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (operation) (rate(rueidis_command_errors{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_command_errors{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m]))",
+                  "unitOverride": "1/s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "errors/s",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 48,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "Open connections, per running copy",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (instance) (rueidis_dial_conns{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"} or rueidis_dial_conns{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}})"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "connections",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 48,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "New connections per second",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(rueidis_dial_attempt{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_dial_attempt{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m]))",
+                  "unitOverride": "1/s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "attempts"
+              },
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum(rate(rueidis_dial_success{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_dial_success{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m]))",
+                  "unitOverride": "1/s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "successes"
+              }
+            ],
+            "yAxis": {
+              "label": "connections/s",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 48,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "Connection time p99",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "histogram_quantile(0.99, sum by (le) (rate(rueidis_dial_latency_bucket{job=~\"${service.value}\", \"redis.instance\"=~\"${memorystore_instance.value}\"}[5m]) or rate(rueidis_dial_latency_bucket{job=~\"${service.value}\", \"redis.instance\"=\"\", ${memorystore_instance}}[5m])))",
+                  "unitOverride": "s"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1",
+                "legendTemplate": "p99"
+              }
+            ],
+            "yAxis": {
+              "label": "time",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 64,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "Memorystore CPU utilization (max)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (instance_id) ({\"memorystore.googleapis.com/instance/cpu/maximum_utilization\", instance_id=~\"${memorystore_instance.value}\"})",
+                  "unitOverride": "10^2.%"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "CPU",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 16,
+        "yPos": 64,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "Memorystore memory utilization (max)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "max by (instance_id) ({\"memorystore.googleapis.com/instance/memory/maximum_utilization\", instance_id=~\"${memorystore_instance.value}\"})",
+                  "unitOverride": "10^2.%"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "memory",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      },
+      {
+        "xPos": 32,
+        "yPos": 64,
+        "width": 16,
+        "height": 16,
+        "widget": {
+          "title": "Memorystore connected clients",
+          "xyChart": {
+            "dataSets": [
+              {
+                "timeSeriesQuery": {
+                  "prometheusQuery": "sum by (instance_id) ({\"memorystore.googleapis.com/instance/clients/total_connected_clients\", instance_id=~\"${memorystore_instance.value}\"})"
+                },
+                "plotType": "LINE",
+                "targetAxis": "Y1"
+              }
+            ],
+            "yAxis": {
+              "label": "clients",
+              "scale": "LINEAR"
+            },
+            "chartOptions": {
+              "mode": "COLOR"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

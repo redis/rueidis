@@ -21,7 +21,7 @@ import (
 )
 
 const LibName = "rueidis"
-const LibVer = "1.0.80"
+const LibVer = "1.0.81"
 
 var (
 	noHello = regexp.MustCompile("unknown command .?(HELLO|hello).?")
@@ -694,7 +694,7 @@ func (p *pipe) _backgroundRead() (err error) {
 					skipUnsubReply = false
 					continue
 				}
-				panic(protocolbug)
+				return protocolBug(&msg, "")
 			}
 			if multi == nil {
 				multi = ones
@@ -754,7 +754,7 @@ func (p *pipe) _backgroundRead() (err error) {
 			prply = false
 			unsub = false
 			if !multi[ff].NoReply() {
-				panic(protocolbug)
+				return protocolBug(&msg, multi[ff].Commands()[0])
 			}
 			skip = len(multi[ff].Commands()) - 2
 			msg = RedisMessage{} // override successful subscribe/unsubscribe response to empty
@@ -766,7 +766,7 @@ func (p *pipe) _backgroundRead() (err error) {
 		} else if skipUnsubReply {
 			// See https://github.com/redis/rueidis/pull/691
 			if !isUnsubReply(&msg) {
-				panic(protocolbug)
+				return protocolBug(&msg, multi[ff].Commands()[0])
 			}
 			skipUnsubReply = false
 			continue
@@ -780,6 +780,50 @@ func (p *pipe) _backgroundRead() (err error) {
 			p.queue.FinishResult()
 		}
 	}
+}
+
+// protocolBug reports a reply that does not match the command waiting for it, named by waiting,
+// or that arrived when no command was waiting, if waiting is empty.
+// It panics, unless RUEIDIS_NO_PROTOCOL_BUG_PANIC is set. Then it returns the error
+// for _backgroundRead to return, which closes the pipe and fails the commands waiting on it.
+func protocolBug(msg *RedisMessage, waiting string) error {
+	var err error
+	if waiting == "" {
+		err = fmt.Errorf("%w: got %s with no command waiting", ErrProtocolBug, describeReply(msg))
+	} else {
+		err = fmt.Errorf("%w: got %s while waiting for %s", ErrProtocolBug, describeReply(msg), waiting)
+	}
+	if !noProtocolBugPanicFromEnv {
+		panic(err)
+	}
+	return err
+}
+
+// describeReply names the type and size of a reply, for an error message.
+// It leaves out the content, which can hold application data,
+// except for the code of an error reply and the kind of a push message.
+func describeReply(m *RedisMessage) string {
+	name, ok := typeNames[m.typ]
+	if !ok {
+		name = fmt.Sprintf("type %q", m.typ)
+	}
+	switch m.typ {
+	case typeSimpleErr, typeBlobErr:
+		// Show the code, such as ERR or READONLY, but not other text that a script can put first.
+		if code, _, _ := strings.Cut(m.string(), " "); code != "" && len(code) <= 32 && strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == "" {
+			return name + " " + code
+		}
+		fallthrough
+	case typeBlobString, typeSimpleString, typeVerbatimString:
+		return fmt.Sprintf("%s of %d bytes", name, len(m.string()))
+	case typePush, typeArray, typeSet, typeMap, typeAttribute:
+		vs := m.values()
+		if m.typ == typePush && len(vs) != 0 && vs[0].IsString() {
+			return fmt.Sprintf("%s %q of %d elements", name, vs[0].string(), len(vs))
+		}
+		return fmt.Sprintf("%s of %d elements", name, len(vs))
+	}
+	return name
 }
 
 func (p *pipe) backgroundPing() {
@@ -2136,7 +2180,6 @@ func epipeFn(err error) *pipe {
 }
 
 const (
-	protocolbug  = "protocol bug, message handled out of order"
 	wrongreceive = "only SUBSCRIBE, SSUBSCRIBE, or PSUBSCRIBE command are allowed in Receive"
 	multiexecsub = "SUBSCRIBE/UNSUBSCRIBE are not allowed in MULTI/EXEC block"
 	panicmgetcsc = "MGET and JSON.MGET in DoMultiCache are not implemented, use DoCache instead"

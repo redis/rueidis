@@ -8,8 +8,8 @@ replace github.com/redis/rueidis/rueidisotel => ../rueidisotel
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/redis/rueidis v1.0.80
-	github.com/redis/rueidis/rueidisotel v1.0.80
+	github.com/redis/rueidis v1.0.81
+	github.com/redis/rueidis/rueidisotel v1.0.81
 	go.opentelemetry.io/contrib/detectors/gcp v1.47.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.47.0
