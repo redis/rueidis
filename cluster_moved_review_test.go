@@ -369,3 +369,39 @@ func TestMovedReviewMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
 		}
 	}
 }
+
+func TestMovedReviewDisableRetryPartialResolutionKeepsSelectorChoice(t *testing.T) {
+	var queries, selections, wrongTarget atomic.Int32
+	partial := NewResult(slicemsg(typeArray, []RedisMessage{slicemsg(typeArray, []RedisMessage{{typ: typeInteger, intlen: 8192}, {typ: typeInteger, intlen: 16383}, slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.2.1"), {typ: typeInteger, intlen: 0}}), slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.3.1"), {typ: typeInteger, intlen: 1}})})}), nil)
+	c := reviewMovedClient(t, ClientOption{DisableRetry: true, SendToReplicas: func(Completed) bool { return true }, ReadNodeSelector: func(uint16, []NodeInfo) int {
+		if queries.Load() == 1 {
+			return 0
+		}
+		return int((selections.Add(1) - 1) % 2)
+	}}, func() RedisResult {
+		if queries.Add(1) == 1 {
+			return slotsResp
+		}
+		return partial
+	}, func(dst string, cmd Completed) RedisResult {
+		if dst == "127.0.0.1:0" || dst == "127.0.3.1:1" {
+			if dst == "127.0.3.1:1" {
+				wrongTarget.Add(1)
+			}
+			return NewResult(strmsg('-', fmt.Sprintf("MOVED %d ?:6379", cmd.Slot())), nil)
+		}
+		return NewResult(strmsg('+', "OK"), nil)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results := c.DoMulti(ctx, c.B().Get().Key("a").Build(), c.B().Get().Key("bar").Build())
+	if err := results[0].Error(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := IsRedisErr(results[1].Error()); !ok {
+		t.Fatalf("unresolved slot should retain MOVED: %v", results[1].Error())
+	}
+	if queries.Load() != 2 || selections.Load() != 1 || wrongTarget.Load() != 0 {
+		t.Fatalf("queries=%d selections=%d wrong-target=%d", queries.Load(), selections.Load(), wrongTarget.Load())
+	}
+}

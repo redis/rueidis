@@ -1431,8 +1431,7 @@ retry:
 				if len(retries.m) == 0 {
 					return results.s
 				}
-				clear(retries.Unknown)
-				retries.Unknown = retries.Unknown[:0]
+				retries.Unknown = resolvedMovedOnly(retries.Unknown)
 			}
 			if held == nil {
 				held = connretryp.Get(0, 0)
@@ -1973,8 +1972,7 @@ retry:
 				if len(retries.m) == 0 {
 					return results.s
 				}
-				clear(retries.Unknown)
-				retries.Unknown = retries.Unknown[:0]
+				retries.Unknown = resolvedMovedOnly(retries.Unknown)
 			}
 			if held == nil {
 				held = connretrycachep.Get(0, 0)
@@ -2598,6 +2596,17 @@ func unresolvedMoved(moved []unknownMoved) (map[int]bool, map[uint16]bool) {
 		}
 	}
 	return blocked, slots
+}
+
+func resolvedMovedOnly(moved []unknownMoved) []unknownMoved {
+	kept := moved[:0]
+	for _, m := range moved {
+		if m.target != nil {
+			kept = append(kept, m)
+		}
+	}
+	clear(moved[len(kept):])
+	return kept
 }
 
 func resolvedMovedTargets(moved []unknownMoved) map[int]conn {
