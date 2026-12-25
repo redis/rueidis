@@ -23,7 +23,7 @@ if redis.call('EXISTS', filterKey, nextFilterKey, counterKey, nextCounterKey, la
 	local current_time = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
 	redis.call('MSET', filterKey, "", counterKey, 0, nextFilterKey, "", nextCounterKey, 0)
-	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf, 'NX')
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2, 'NX')
 end
 
 return 1
@@ -42,13 +42,17 @@ local lastRotationKey = KEYS[5]
 
 local time = redis.call('TIME')
 local current_time = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2])/1000)
-local acquiredLock = redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf, 'NX')
+local lastRotation = tonumber(redis.call('GET', lastRotationKey))
 
-if acquiredLock then
+if not lastRotation or current_time - lastRotation >= windowHalf * 2 then
+	redis.call('MSET', filterKey, "", counterKey, 0, nextFilterKey, "", nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
+elseif current_time - lastRotation >= windowHalf then
 	redis.call('RENAME', nextFilterKey, filterKey)
 	redis.call('RENAME', nextCounterKey, counterKey)
 	redis.call('SET', nextFilterKey, "")
 	redis.call('SET', nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
 end
 
 local counter = 0
@@ -83,13 +87,17 @@ local lastRotationKey = KEYS[5]
 
 local time = redis.call('TIME')
 local current_time = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2])/1000)
-local acquiredLock = redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf, 'NX')
+local lastRotation = tonumber(redis.call('GET', lastRotationKey))
 
-if acquiredLock then
+if not lastRotation or current_time - lastRotation >= windowHalf * 2 then
+	redis.call('MSET', filterKey, "", counterKey, 0, nextFilterKey, "", nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
+elseif current_time - lastRotation >= windowHalf then
 	redis.call('RENAME', nextFilterKey, filterKey)
 	redis.call('RENAME', nextCounterKey, counterKey)
 	redis.call('SET', nextFilterKey, "")
 	redis.call('SET', nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
 end
 
 local result = {}
@@ -122,13 +130,17 @@ local lastRotationKey = KEYS[5]
 
 local time = redis.call('TIME')
 local current_time = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2])/1000)
-local acquiredLock = redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf, 'NX')
+local lastRotation = tonumber(redis.call('GET', lastRotationKey))
 
-if acquiredLock then
+if not lastRotation or current_time - lastRotation >= windowHalf * 2 then
+	redis.call('MSET', filterKey, "", counterKey, 0, nextFilterKey, "", nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
+elseif current_time - lastRotation >= windowHalf then
 	redis.call('RENAME', nextFilterKey, filterKey)
 	redis.call('RENAME', nextCounterKey, counterKey)
 	redis.call('SET', nextFilterKey, "")
 	redis.call('SET', nextCounterKey, 0)
+	redis.call('SET', lastRotationKey, tostring(current_time), 'PX', windowHalf * 2)
 end
 
 local result = {}
