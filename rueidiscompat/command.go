@@ -103,7 +103,7 @@ func (cmd *Cmd) from(res rueidis.RedisResult) {
 		return
 	}
 	if msg, err := res.ToMessage(); err == nil {
-		val = dropVerbatimFormats(&msg, val)
+		val = dropVerbatimFormats(msg, val)
 	}
 	cmd.SetVal(val)
 	cmd.setIsCacheHit(res.IsCacheHit())
@@ -111,7 +111,7 @@ func (cmd *Cmd) from(res rueidis.RedisResult) {
 
 // dropVerbatimFormats drops the format of every RESP3 verbatim string in val, the result of
 // msg.ToAny(), like the "txt:" of INFO, as go-redis does.
-func dropVerbatimFormats(msg *rueidis.RedisMessage, val any) any {
+func dropVerbatimFormats(msg rueidis.RedisMessage, val any) any {
 	switch v := val.(type) {
 	case string:
 		if msg.IsVerbatimString() && len(v) >= 4 {
@@ -120,19 +120,44 @@ func dropVerbatimFormats(msg *rueidis.RedisMessage, val any) any {
 	case []any:
 		if values, err := msg.ToArray(); err == nil && len(values) == len(v) {
 			for i := range v {
-				v[i] = dropVerbatimFormats(&values[i], v[i])
+				v[i] = dropVerbatimFormats(values[i], v[i])
 			}
 		}
 	case map[string]any:
-		if values, err := msg.ToMap(); err == nil {
-			for k, m := range values {
-				if e, ok := v[k]; ok {
-					v[k] = dropVerbatimFormats(&m, e)
+		// ToMap allocates a new map, so call it only when a value may be a verbatim string.
+		if mayHoldVerbatimString(v) {
+			if values, err := msg.ToMap(); err == nil {
+				for k, m := range values {
+					if e, ok := v[k]; ok {
+						v[k] = dropVerbatimFormats(m, e)
+					}
 				}
 			}
 		}
 	}
 	return val
+}
+
+// mayHoldVerbatimString reports whether val, nested values included, holds a string whose 4th
+// byte is ':', as in the result of ToAny() for a verbatim string.
+func mayHoldVerbatimString(val any) bool {
+	switch v := val.(type) {
+	case string:
+		return len(v) >= 4 && v[3] == ':'
+	case []any:
+		for _, e := range v {
+			if mayHoldVerbatimString(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, e := range v {
+			if mayHoldVerbatimString(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newCmd(res rueidis.RedisResult) *Cmd {

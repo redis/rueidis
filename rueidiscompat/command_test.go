@@ -1631,6 +1631,18 @@ func TestCmdFromVerbatimString(t *testing.T) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
 	})
+
+	t.Run("map", func(t *testing.T) {
+		cmd := newCmd(mock.Result(mock.RedisMap(map[string]rueidis.RedisMessage{
+			"verbatim": mock.RedisVerbatimString("txt", "a"),
+			"blob":     mock.RedisBlobString("txt:b"),
+			"plain":    mock.RedisMap(map[string]rueidis.RedisMessage{"k": mock.RedisInt64(1)}),
+		})))
+		want := map[string]any{"verbatim": "a", "blob": "txt:b", "plain": map[string]any{"k": int64(1)}}
+		if got := cmd.Val(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
 }
 
 func TestTopKInfoCmdFrom(t *testing.T) {
