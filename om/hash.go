@@ -74,29 +74,38 @@ func (r *HashRepository[T]) toExec(entity *T) (verf reflect.Value, exec rueidis.
 	} else {
 		verf = reflect.ValueOf(int64(0)) // verless, set verf to a dummy value
 	}
-	fields := r.factory.NewConverter(val).ToHash()
-	keyVal := fields[r.schema.key.name]
-	var verVal string
-	if !r.schema.verless {
-		verVal = fields[r.schema.ver.name]
-	}
 	extVal := int64(0)
 	if r.schema.ext != nil {
 		if ext, ok := val.Field(r.schema.ext.idx).Interface().(time.Time); ok && !ext.IsZero() {
 			extVal = ext.UnixMilli()
 		}
 	}
-	exec.Keys = []string{key(r.prefix, keyVal)}
-	if extVal != 0 {
-		exec.Args = make([]string, 0, len(fields)*2+1)
-	} else {
-		exec.Args = make([]string, 0, len(fields)*2)
+	size := len(r.factory.fields) * 2
+	if r.schema.verless {
+		size += 2
 	}
-	exec.Args = append(exec.Args, r.schema.ver.name, verVal) // keep the ver field be the first pair for the hashSaveScript
-	delete(fields, r.schema.ver.name)
-	for k, v := range fields {
+	if extVal != 0 {
+		size++
+	}
+	exec.Args = make([]string, 2, size)
+	exec.Args[0] = r.schema.ver.name // keep the ver field be the first pair for the hashSaveScript
+	var keyVal string
+	conv := r.factory.NewConverter(val)
+	for k, f := range r.factory.fields {
+		v, ok := conv.fieldString(f)
+		if !ok {
+			continue
+		}
+		if k == r.schema.ver.name {
+			exec.Args[1] = v
+			continue
+		}
+		if k == r.schema.key.name {
+			keyVal = v
+		}
 		exec.Args = append(exec.Args, k, v)
 	}
+	exec.Keys = []string{key(r.prefix, keyVal)}
 	if extVal != 0 {
 		exec.Args = append(exec.Args, strconv.FormatInt(extVal, 10))
 	}
