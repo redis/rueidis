@@ -172,6 +172,22 @@ func test(t *testing.T, storeFn func() CacheStore) {
 	})
 }
 
+func TestSimpleCacheAdapterKeyBoundary(t *testing.T) {
+	store := NewSimpleCacheAdapter(&simple{store: map[string]RedisMessage{}})
+	now := time.Now()
+	store.Flight("keyP", "TTL", time.Minute, now)
+	store.Update("keyP", "TTL", strmsg('+', "60"))
+
+	if v, e := store.Flight("key", "PTTL", time.Minute, now); v.typ != 0 || e != nil {
+		t.Fatal("PTTL reused the cached TTL for a different key")
+	}
+	store.Update("key", "PTTL", strmsg('+', "60000"))
+	store.Delete([]RedisMessage{strmsg('+', "keyP")})
+	if v, _ := store.Flight("key", "PTTL", time.Minute, now); v.string() != "60000" {
+		t.Fatal("invalidating keyP also invalidated key")
+	}
+}
+
 func TestCacheStore(t *testing.T) {
 	t.Run("LRUCacheStore", func(t *testing.T) {
 		test(t, func() CacheStore {
