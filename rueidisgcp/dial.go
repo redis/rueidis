@@ -99,11 +99,10 @@ func (w *dialWait) DialCtxFn(ctx context.Context, dst string, dialer *net.Dialer
 		// it and fails later doesn't count (see below).
 		w.addrs[dst] = &dialState{at: now, until: now}
 	case ctx.Err() == nil: // the caller's context ending says nothing about the node
-		// So the wait may never start for a node that drops packets: its dials end by
-		// timeout, and when the caller's deadline is shorter than Dialer.Timeout (5s by
-		// default), the caller's context ends first. Those dials don't come in bursts,
-		// though: each lasts the caller's whole deadline, and rueidis runs one dial at a
-		// time per connection, with other callers waiting for its result.
+		// It can end first only for the connections of the blocking pools and for the RESP2
+		// pub/sub connection: rueidis dials the multiplexed ones without the caller's deadline
+		// or cancellation, so their dials to a node that drops packets end by Dialer.Timeout
+		// (5s by default) and count.
 		now := w.now()
 		w.forget(now)
 		f := w.addrs[dst]

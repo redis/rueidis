@@ -119,6 +119,9 @@ type ClientOption struct {
 	DialFn func(string, *net.Dialer, *tls.Config) (conn net.Conn, err error)
 
 	// DialCtxFn allows for a custom function to be used to create net.Conn connections
+	// The context of a multiplexed connection keeps the values of the request that started the dial,
+	// but not its cancellation or deadline, because other requests may be waiting for the same connection.
+	// The function should therefore limit the dial itself, for example with the Dialer.Timeout of the given dialer.
 	DialCtxFn func(context.Context, string, *net.Dialer, *tls.Config) (conn net.Conn, err error)
 
 	// NewCacheStoreFn allows a custom client side caching store for each connection
