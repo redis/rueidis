@@ -39,15 +39,6 @@ func (c *call) Do(ctx context.Context, fn func() error) error {
 	return c.join(ctx, fn, false, 0)
 }
 
-// DoNow joins or starts a background run, ending a pending DelayDo delay immediately.
-// Each caller can stop waiting without cancelling the shared run.
-func (c *call) DoNow(ctx context.Context, fn func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return c.join(ctx, fn, true, 0)
-}
-
 // DoNowInterval bounds successive refresh rounds while sharing concurrent callers.
 func (c *call) DoNowInterval(ctx context.Context, fn func() error, interval time.Duration) error {
 	if err := ctx.Err(); err != nil {

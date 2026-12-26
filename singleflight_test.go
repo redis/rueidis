@@ -337,7 +337,7 @@ func TestSingleFlightDelayDoHonorsDelay(t *testing.T) {
 	}
 }
 
-func TestSingleFlightDoNowJoinsWokenRun(t *testing.T) {
+func TestSingleFlightDoNowIntervalJoinsWokenRun(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	// A fast delayed callback can finish as soon as it is woken. Every caller must
 	// still join that exact run instead of starting another callback in the gap.
@@ -346,7 +346,7 @@ func TestSingleFlightDoNowJoinsWokenRun(t *testing.T) {
 		sg := call{}
 		var calls atomic.Int64
 		sg.DelayDo(time.Hour, func() error { calls.Add(1); return want })
-		if err := sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }); err != want {
+		if err := sg.DoNowInterval(context.Background(), func() error { calls.Add(1); return nil }, 0); err != want {
 			t.Fatalf("did not join delayed result: %v", err)
 		}
 		if n := calls.Load(); n != 1 {
@@ -355,18 +355,20 @@ func TestSingleFlightDoNowJoinsWokenRun(t *testing.T) {
 	}
 }
 
-func TestSingleFlightDoNowCancellationIsIndependent(t *testing.T) {
+func TestSingleFlightDoNowIntervalCancellationIsIndependent(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	sg := call{}
 	started, release := make(chan struct{}), make(chan struct{})
 	want := errors.New("shared result")
 	sg.DelayDo(time.Hour, func() error { close(started); <-release; return want })
 	done := make(chan error, 1)
-	go func() { done <- sg.DoNow(context.Background(), func() error { return nil }) }()
+	go func() { done <- sg.DoNowInterval(context.Background(), func() error { return nil }, 0) }()
 	<-started
 	ctx, cancel := context.WithCancel(context.Background())
 	waiting := make(chan error, 1)
-	go func() { waiting <- sg.DoNow(ctx, func() error { t.Error("ran another callback"); return nil }) }()
+	go func() {
+		waiting <- sg.DoNowInterval(ctx, func() error { t.Error("ran another callback"); return nil }, 0)
+	}()
 	deadline := time.Now().Add(time.Second)
 	for sg.suppressing() < 3 && time.Now().Before(deadline) {
 		runtime.Gosched()
@@ -380,12 +382,12 @@ func TestSingleFlightDoNowCancellationIsIndependent(t *testing.T) {
 		t.Fatalf("cancellation changed shared result: %v", err)
 	}
 	var runs int
-	if err := sg.DoNow(context.Background(), func() error { runs++; return nil }); err != nil || runs != 1 {
+	if err := sg.DoNowInterval(context.Background(), func() error { runs++; return nil }, 0); err != nil || runs != 1 {
 		t.Fatalf("new run: %v, calls %d", err, runs)
 	}
 }
 
-func TestSingleFlightDoNowInitiatorCancellation(t *testing.T) {
+func TestSingleFlightDoNowIntervalInitiatorCancellation(t *testing.T) {
 	for _, kind := range []string{"cancel", "deadline"} {
 		t.Run(kind, func(t *testing.T) {
 			defer ShouldNotLeak(SetupLeakDetection())
@@ -411,7 +413,7 @@ func TestSingleFlightDoNowInitiatorCancellation(t *testing.T) {
 			defer cancel()
 			initiator := make(chan error, 1)
 			go func() {
-				initiator <- sg.DoNow(ctx, func() error { calls.Add(1); close(started); <-release; return want })
+				initiator <- sg.DoNowInterval(ctx, func() error { calls.Add(1); close(started); <-release; return want }, 0)
 			}()
 			select {
 			case <-started:
@@ -419,7 +421,9 @@ func TestSingleFlightDoNowInitiatorCancellation(t *testing.T) {
 				t.Fatal("refresh did not start")
 			}
 			follower := make(chan error, 1)
-			go func() { follower <- sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }) }()
+			go func() {
+				follower <- sg.DoNowInterval(context.Background(), func() error { calls.Add(1); return nil }, 0)
+			}()
 			deadline := time.Now().Add(time.Second)
 			for sg.suppressing() < 2 {
 				if time.Now().After(deadline) {
@@ -456,7 +460,7 @@ func TestSingleFlightDoNowInitiatorCancellation(t *testing.T) {
 			if n := calls.Load(); n != 1 {
 				t.Fatalf("executed %d callbacks, want 1", n)
 			}
-			if err := sg.DoNow(context.Background(), func() error { calls.Add(1); return nil }); err != nil || calls.Load() != 2 {
+			if err := sg.DoNowInterval(context.Background(), func() error { calls.Add(1); return nil }, 0); err != nil || calls.Load() != 2 {
 				t.Fatalf("next refresh failed: err=%v callbacks=%d", err, calls.Load())
 			}
 		})

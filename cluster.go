@@ -413,32 +413,7 @@ func (c *clusterClient) _refresh() (err error) {
 		}
 	}
 	if replaced != nil {
-		for _, g := range append(slices.Collect(maps.Values(groups)), replicaGroups...) {
-			hit := false
-			for i := range g.nodes {
-				if _, ok := replaced[g.nodes[i].conn]; ok {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				continue
-			}
-			for _, slot := range g.slots {
-				for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
-					if cc, ok := replaced[wslots[i]]; ok {
-						wslots[i] = cc
-					}
-					if rslots != nil {
-						for j := range rslots[i] {
-							if cc, ok := replaced[rslots[i][j].conn]; ok {
-								rslots[i][j].conn = cc
-							}
-						}
-					}
-				}
-			}
-		}
+		reconcileReplacedConns(append(slices.Collect(maps.Values(groups)), replicaGroups...), replaced, &wslots, rslots)
 	}
 	if c.replicaOnly() {
 		c.primaryGroups = groups
@@ -459,6 +434,37 @@ func (c *clusterClient) _refresh() (err error) {
 	}
 
 	return nil
+}
+
+// reconcileReplacedConns publishes the live connections in both route maps
+// and retained node metadata. The refresh caller holds c.mu.
+func reconcileReplacedConns(groups []group, replaced map[conn]conn, wslots *[16384]conn, rslots [][]NodeInfo) {
+	for _, g := range groups {
+		hit := false
+		for i := range g.nodes {
+			if cc, ok := replaced[g.nodes[i].conn]; ok {
+				g.nodes[i].conn = cc
+				hit = true
+			}
+		}
+		if !hit {
+			continue
+		}
+		for _, slot := range g.slots {
+			for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
+				if cc, ok := replaced[wslots[i]]; ok {
+					wslots[i] = cc
+				}
+				if rslots != nil {
+					for j := range rslots[i] {
+						if cc, ok := replaced[rslots[i][j].conn]; ok {
+							rslots[i][j].conn = cc
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 func (c *clusterClient) clusterRefreshConns() []conn {
@@ -900,7 +906,7 @@ process:
 		if isUnknownEndpoint(addr) {
 			prev = from // Compare topology with the node that actually sent MOVED ?.
 		}
-		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(Completed(cmd)), c.replicaOnly() && !commandReadOnly(Completed(cmd)))
+		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(cmd), c.replicaOnly() && !cmd.IsReadOnly())
 		if err == ErrNoSlot {
 			return resp
 		}
@@ -1482,11 +1488,12 @@ func fillErrs(n int, err error) (results []RedisResult) {
 }
 
 func (c *clusterClient) doCache(ctx context.Context, cmd Cacheable, ttl time.Duration) (resp RedisResult) {
+	completed := Completed(cmd)
 	attempts := 1
 	redirects := 0
 
 retry:
-	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(Completed(cmd)))
+	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(completed))
 	if err != nil {
 		return NewErrorResult(err)
 	}
@@ -1506,7 +1513,7 @@ process:
 		if isUnknownEndpoint(addr) {
 			prev = from // Compare topology with the node that actually sent MOVED ?.
 		}
-		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(Completed(cmd)), c.replicaOnly() && !commandReadOnly(Completed(cmd)))
+		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(completed), c.replicaOnly() && !completed.IsReadOnly())
 		if err == ErrNoSlot {
 			return resp
 		}
@@ -1532,7 +1539,7 @@ process:
 		goto process
 	case RedirectRetry:
 		if c.retry {
-			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, Completed(cmd), resp.Error())
+			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, completed, resp.Error())
 			if shouldRetry {
 				attempts++
 				goto retry
@@ -2056,7 +2063,7 @@ receive:
 		}
 	}
 ret:
-	if atomic.LoadUint32(&c.stop) != 0 {
+	if err != nil && atomic.LoadUint32(&c.stop) != 0 {
 		err = ErrClosing
 	}
 	if err == nil {
@@ -2272,8 +2279,6 @@ func (c *clusterClient) resolveMoved(moved []unknownMoved) bool {
 	}
 	return ready
 }
-
-func commandReadOnly(cmd Completed) bool { return cmd.IsReadOnly() }
 
 // MOVED names the slot even when an arbitrary command has none attached.
 func movedSlot(err error, fallback uint16) uint16 {
