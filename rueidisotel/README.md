@@ -13,6 +13,18 @@ Client side caching metrics:
 
 These metrics can include additional labels using `Labeler` (see below).
 
+Pass `rueidisotel.WithCacheMetrics()` to `NewClient` to observe the built-in
+client-side caches:
+
+- `rueidis_client_cache_usage_bytes` is the total estimated size of cached entries.
+- `rueidis_client_cache_capacity_bytes` is the total configured capacity across live caches.
+- `rueidis_client_cache_max_utilization_ratio` is the highest usage-to-capacity ratio of any live cache.
+
+Collection uses `MetricAttrs` and reads local accounting. Expired entries
+continue to count until the cache removes them. The client emits these gauges
+while at least one built-in cache is live. Use distinct `MetricAttrs` to identify
+clients that share a meter provider.
+
 Client side command metrics:
 - `rueidis_command_duration_seconds`: histogram of command duration
 - `rueidis_command_errors`: number of command errors

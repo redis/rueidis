@@ -878,3 +878,122 @@ func histogramHasAttrPair(metrics metricdata.ResourceMetrics, name, k1, v1, k2, 
 	}
 	return false
 }
+
+type cacheStoreStub struct{ rueidis.CacheStore }
+
+func (cacheStoreStub) Close(error) {}
+
+func TestCacheMetrics(t *testing.T) {
+	const (
+		usage       = "rueidis_client_cache_usage_bytes"
+		capacity    = "rueidis_client_cache_capacity_bytes"
+		utilization = "rueidis_client_cache_max_utilization_ratio"
+		budget      = 4096
+	)
+	ctx := context.Background()
+	attr := attribute.String("client", "cache-metrics")
+	newReader := func(t *testing.T) (*metric.ManualReader, Option) {
+		t.Helper()
+		reader := metric.NewManualReader()
+		provider := metric.NewMeterProvider(metric.WithReader(reader))
+		t.Cleanup(func() { _ = provider.Shutdown(ctx) })
+		return reader, WithMeterProvider(provider)
+	}
+	collect := func(t *testing.T, reader *metric.ManualReader) map[string]float64 {
+		t.Helper()
+		var data metricdata.ResourceMetrics
+		if err := reader.Collect(ctx, &data); err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]float64)
+		for _, scope := range data.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				switch m.Name {
+				case usage, capacity:
+					points := m.Data.(metricdata.Gauge[int64]).DataPoints
+					if len(points) != 1 || points[0].Attributes != attribute.NewSet(attr) || m.Unit != "By" {
+						t.Fatalf("unexpected %s metric: %+v", m.Name, m)
+					}
+					got[m.Name] = float64(points[0].Value)
+				case utilization:
+					points := m.Data.(metricdata.Gauge[float64]).DataPoints
+					if len(points) != 1 || points[0].Attributes != attribute.NewSet(attr) || m.Unit != "1" {
+						t.Fatalf("unexpected %s metric: %+v", m.Name, m)
+					}
+					got[m.Name] = points[0].Value
+				}
+			}
+		}
+		return got
+	}
+
+	options := rueidis.ClientOption{
+		InitAddress:       []string{"127.0.0.1:6379"},
+		ForceSingleClient: true,
+		PipelineMultiplex: -1,
+		CacheSizeEachConn: budget,
+	}
+	t.Run("usage and close", func(t *testing.T) {
+		reader, provider := newReader(t)
+		client, err := NewClient(options, provider, WithCacheMetrics(), MetricAttrs(attr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if got := collect(t, reader); len(got) != 3 || got[usage] != 0 || got[capacity] != budget || got[utilization] != 0 {
+			t.Fatalf("empty cache: %v", got)
+		}
+
+		key := "rueidisotel:cache-metrics"
+		if err := client.Do(ctx, client.B().Set().Key(key).Value("v").Ex(time.Minute).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+		if val, err := client.DoCache(ctx, client.B().Get().Key(key).Cache(), time.Minute).ToString(); err != nil || val != "v" {
+			t.Fatalf("GET = %q, %v", val, err)
+		}
+		if got := collect(t, reader); len(got) != 3 || got[usage] <= 0 || got[capacity] != budget || got[utilization] != got[usage]/budget {
+			t.Fatalf("populated cache: %v", got)
+		}
+
+		client.Close()
+		if got := collect(t, reader); len(got) != 0 {
+			t.Fatalf("closed client still emits cache metrics: %v", got)
+		}
+	})
+
+	for _, name := range []string{"default", "disabled", "custom", "dial failure"} {
+		t.Run(name, func(t *testing.T) {
+			reader, provider := newReader(t)
+			clientOptions := options
+			opts := []Option{provider, MetricAttrs(attr)}
+			if name != "default" {
+				opts = append(opts, WithCacheMetrics())
+			}
+			switch name {
+			case "disabled":
+				clientOptions.DisableCache = true
+			case "custom":
+				clientOptions.NewCacheStoreFn = func(rueidis.CacheStoreOption) rueidis.CacheStore {
+					return cacheStoreStub{}
+				}
+			case "dial failure":
+				clientOptions.DialCtxFn = func(context.Context, string, *net.Dialer, *tls.Config) (net.Conn, error) {
+					return nil, errMocked
+				}
+			}
+			client, err := NewClient(clientOptions, opts...)
+			if name == "dial failure" {
+				if !errors.Is(err, errMocked) {
+					t.Fatalf("NewClient error = %v, want %v", err, errMocked)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else {
+				defer client.Close()
+			}
+			if got := collect(t, reader); len(got) != 0 {
+				t.Fatalf("unexpected cache metrics: %v", got)
+			}
+		})
+	}
+}

@@ -243,18 +243,20 @@ func (c *commandMetrics) recordError(ctx context.Context, op string, err error) 
 }
 
 type otelclient struct {
-	client          rueidis.Client
-	meterProvider   metric.MeterProvider
-	tracerProvider  trace.TracerProvider
-	tracer          trace.Tracer
-	meter           metric.Meter
-	cscMiss         metric.Int64Counter
-	cscHits         metric.Int64Counter
-	sAttrs          trace.SpanStartEventOption
-	tAttrs          trace.SpanStartEventOption
-	dbStmtFunc      StatementFunc
-	histogramOption HistogramOption
-	metricAttrs     []attribute.KeyValue
+	client            rueidis.Client
+	meterProvider     metric.MeterProvider
+	tracerProvider    trace.TracerProvider
+	tracer            trace.Tracer
+	meter             metric.Meter
+	cscMiss           metric.Int64Counter
+	cscHits           metric.Int64Counter
+	sAttrs            trace.SpanStartEventOption
+	tAttrs            trace.SpanStartEventOption
+	dbStmtFunc        StatementFunc
+	histogramOption   HistogramOption
+	cacheMetrics      bool
+	cacheRegistration metric.Registration
+	metricAttrs       []attribute.KeyValue
 	commandMetrics
 }
 
@@ -433,6 +435,9 @@ func (o *otelclient) Mode() rueidis.ClientMode {
 }
 
 func (o *otelclient) Close() {
+	if o.cacheRegistration != nil {
+		_ = o.cacheRegistration.Unregister()
+	}
 	o.client.Close()
 }
 
