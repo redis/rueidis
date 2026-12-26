@@ -35,23 +35,18 @@ func (c *call) Do(ctx context.Context, fn func() error) error {
 	c.mu.Lock()
 	c.cn++
 	fl := c.fl
-	if fl != nil {
-		c.mu.Unlock()
-		if ctxCh := ctx.Done(); ctxCh != nil {
-			select {
-			case <-fl.ch:
-			case <-ctxCh:
-				return ctx.Err()
-			}
-		} else {
-			<-fl.ch
-		}
-		return fl.err
+	if fl == nil {
+		fl = &flight{ch: make(chan struct{})}
+		c.fl = fl
+		go c.do(fl, fn)
 	}
-	fl = &flight{ch: make(chan struct{})}
-	c.fl = fl
 	c.mu.Unlock()
-	return c.do(fl, fn)
+	select {
+	case <-fl.ch:
+		return fl.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // DelayDo sleeps for delay then runs fn, deduping concurrent callers via singleflight.

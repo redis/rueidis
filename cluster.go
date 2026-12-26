@@ -213,13 +213,19 @@ type clusterslots struct {
 	addr      string
 	reply     RedisResult
 	useShards bool
+	source    conn
+	fallback  *RedisMessage // SLOTS supplements ambiguous ranges in the original SHARDS reply
 }
 
 func (s clusterslots) parse(tls bool) (map[string]group, []group) {
 	if !s.useShards {
 		return parseSlots(s.reply.val, s.addr), nil
 	}
-	return parseShards(s.reply.val, s.addr, tls)
+	groups, replicas := parseShards(s.reply.val, s.addr, tls)
+	if s.fallback != nil {
+		return s.mergeFallback(groups, replicas, tls)
+	}
+	return groups, replicas
 }
 
 func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clusterslots {
@@ -238,7 +244,26 @@ func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clustersl
 	if !useShards {
 		return clusterslots{reply: c.Do(ctx, cmds.SlotCmd), addr: c.Addr()}
 	}
-	return clusterslots{reply: c.Do(ctx, cmds.ShardsCmd), addr: c.Addr(), useShards: true}
+	return clusterslots{reply: c.Do(ctx, cmds.ShardsCmd), addr: c.Addr(), useShards: true, source: c}
+}
+
+// Only the selected SHARDS reply needs a fallback, so a batch adds at most one request.
+func (s clusterslots) resolveAmbiguous(timeout time.Duration) clusterslots {
+	if !s.useShards || s.reply.Error() != nil || !ambiguousShards(s.reply.val) {
+		return s
+	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	reply := s.source.Do(ctx, cmds.SlotCmd)
+	if reply.Error() != nil {
+		return s
+	}
+	s.fallback = &reply.val
+	return s
 }
 
 func (c *clusterClient) _refresh() (err error) {
@@ -247,7 +272,10 @@ func (c *clusterClient) _refresh() (err error) {
 	if err != nil {
 		return err
 	}
-
+	result = result.resolveAmbiguous(c.opt.ConnWriteTimeout)
+	if err := result.reply.Error(); err != nil {
+		return err
+	}
 	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
@@ -390,6 +418,33 @@ func (c *clusterClient) _refresh() (err error) {
 	var replaced map[conn]conn
 
 	c.mu.Lock()
+	// Only retain routes whose advertised owner has an unknown endpoint.
+	// Other shards, including ones with no online primary, update immediately.
+	retained := make(map[conn]struct{})
+	for _, slots := range unknownOwnerSlots(result) {
+		for i := max(slots[0], 0); i <= slots[1] && i < 16384; i++ {
+			if wslots[i] == nil && c.wslots[i] != nil {
+				wslots[i] = c.wslots[i]
+				retained[wslots[i]] = struct{}{}
+			}
+			if c.rslots != nil && (rslots == nil || len(rslots[i]) == 0) {
+				if rslots == nil {
+					rslots = make([][]NodeInfo, 16384)
+				}
+				rslots[i] = c.rslots[i]
+				for _, node := range rslots[i] {
+					retained[node.conn] = struct{}{}
+				}
+			}
+		}
+	}
+	for addr, cc := range c.conns {
+		if _, ok := retained[cc.conn]; ok {
+			if _, replaced := conns[addr]; !replaced {
+				conns[addr] = cc
+			}
+		}
+	}
 	// redirectOrNew may have changed c.conns while the lock was released above.
 	// Reconcile here, otherwise the conns it added are dropped without being closed.
 	for addr, cc := range c.conns {
@@ -530,6 +585,237 @@ func parseEndpoint(fallback, endpoint string, port int64) string {
 		return ""
 	}
 	return net.JoinHostPort(endpoint, strconv.FormatInt(port, 10))
+}
+
+// topologyField reads the alternating key/value representation without allocating a map.
+func topologyField(v RedisMessage, key string) RedisMessage {
+	fields := v.values()
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i].string() == key {
+			return fields[i+1]
+		}
+	}
+	return RedisMessage{}
+}
+
+func ambiguousShards(reply RedisMessage) bool {
+	for _, shard := range reply.values() {
+		if ambiguousShard(shard) {
+			return true
+		}
+	}
+	return false
+}
+
+func ambiguousShard(shard RedisMessage) bool {
+	primary, online := 0, 0
+	shardNodes, slots := topologyField(shard, "nodes"), topologyField(shard, "slots")
+	for _, node := range shardNodes.values() {
+		role, health := topologyField(node, "role"), topologyField(node, "health")
+		if role.string() == "master" {
+			primary++
+			if health.string() == "online" {
+				online++
+			}
+		}
+	}
+	return online > 1 || (primary > 1 && len(slots.values()) == 0)
+}
+
+// mergeFallback uses SLOTS only where SHARDS has ambiguous ownership. In
+// particular, SLOTS must not restore routes to failed primaries of other shards.
+func (s clusterslots) mergeFallback(groups map[string]group, replicas []group, tls bool) (map[string]group, []group) {
+	var ambiguous, protected, replaced [16384]bool
+	missingMembers := make(map[string]bool)
+	missingIDs := make(map[string]bool)
+	health := make(map[string]bool)
+	healthByID := make(map[string]bool)
+	for _, shard := range s.reply.val.values() {
+		nodes := topologyField(shard, "nodes")
+		slots := topologyField(shard, "slots")
+		isAmbiguous := ambiguousShard(shard)
+		for _, node := range nodes.values() {
+			addr := shardNodeAddr(node, s.addr, tls)
+			state, id := topologyField(node, "health"), topologyField(node, "id")
+			if addr != "" {
+				health[addr] = state.string() == "online"
+			}
+			if id.string() != "" {
+				healthByID[id.string()] = state.string() == "online"
+			}
+			// A shard with no slot ranges must be identified by its nodes instead.
+			if isAmbiguous && len(slots.values()) == 0 {
+				if addr != "" {
+					missingMembers[addr] = true
+				}
+				if id.string() != "" {
+					missingIDs[id.string()] = true
+				}
+			}
+		}
+		ranges := slots.values()
+		for i := 0; i+1 < len(ranges); i += 2 {
+			for slot := max(ranges[i].intlen, 0); slot <= ranges[i+1].intlen && slot < 16384; slot++ {
+				if isAmbiguous {
+					ambiguous[slot] = true
+				} else {
+					protected[slot] = true
+				}
+			}
+		}
+	}
+	// Node IDs still identify the shard if its hostname changed between replies.
+	for _, entry := range s.fallback.values() {
+		values := entry.values()
+		if len(values) < 3 {
+			continue
+		}
+		for i, node := range values[2:] {
+			fields := node.values()
+			if len(fields) < 3 {
+				continue
+			}
+			addr := parseEndpoint(s.addr, fields[0].string(), fields[1].intlen)
+			id := fields[2].string()
+			if online, known := healthByID[id]; known {
+				health[addr] = online
+			}
+			if i == 0 && missingIDs[id] {
+				missingMembers[addr] = true
+			}
+		}
+	}
+	patches := make(map[string]group)
+	for owner, g := range parseSlots(*s.fallback, s.addr) {
+		if online, known := health[owner]; known && !online {
+			continue
+		}
+		if !missingMembers[owner] {
+			g.slots = filterSlotRanges(g.slots, &ambiguous, true)
+		}
+		g.slots = filterSlotRanges(g.slots, &protected, false)
+		if len(g.slots) == 0 {
+			continue
+		}
+		// Preserve SHARDS health information for replicas in the resolved shard too.
+		live := g.nodes[:0]
+		for _, node := range g.nodes {
+			if online, known := health[node.Addr]; !known || online {
+				live = append(live, node)
+			}
+		}
+		g.nodes = live
+		patches[owner] = g
+		for _, r := range g.slots {
+			for slot := max(r[0], 0); slot <= r[1] && slot < 16384; slot++ {
+				replaced[slot] = true
+			}
+		}
+	}
+	if len(patches) == 0 {
+		return groups, replicas
+	}
+	for owner, g := range groups {
+		g.slots = filterSlotRanges(g.slots, &replaced, false)
+		if len(g.slots) == 0 {
+			delete(groups, owner)
+		} else {
+			groups[owner] = g
+		}
+	}
+	kept := replicas[:0]
+	for _, g := range replicas {
+		g.slots = filterSlotRanges(g.slots, &replaced, false)
+		if len(g.slots) != 0 {
+			kept = append(kept, g)
+		}
+	}
+	for owner, g := range patches {
+		if current, ok := groups[owner]; ok {
+			current.slots = append(current.slots, g.slots...)
+			groups[owner] = current
+		} else {
+			groups[owner] = g
+		}
+	}
+	return groups, kept
+}
+
+func shardNodeAddr(node RedisMessage, fallback string, tls bool) string {
+	port, endpoint := topologyField(node, "port"), topologyField(node, "endpoint")
+	if tls {
+		if tlsPort := topologyField(node, "tls-port"); tlsPort.intlen > 0 {
+			port = tlsPort
+		}
+	}
+	return parseEndpoint(fallback, endpoint.string(), port.intlen)
+}
+
+// filterSlotRanges keeps the selected (or unselected) portions without changing
+// the input ranges. Unaffected groups reuse their existing slice.
+func filterSlotRanges(ranges [][2]int64, selected *[16384]bool, keep bool) [][2]int64 {
+	unchanged := true
+	for _, r := range ranges {
+		for slot := max(r[0], 0); slot <= r[1] && slot < 16384; slot++ {
+			if selected[slot] != keep {
+				unchanged = false
+				break
+			}
+		}
+		if !unchanged {
+			break
+		}
+	}
+	if unchanged {
+		return ranges
+	}
+	var result [][2]int64
+	for _, r := range ranges {
+		start := int64(-1)
+		end := min(r[1], 16383)
+		for slot := max(r[0], 0); slot <= end; slot++ {
+			if selected[slot] == keep {
+				if start < 0 {
+					start = slot
+				}
+			} else if start >= 0 {
+				result = append(result, [2]int64{start, slot - 1})
+				start = -1
+			}
+		}
+		if start >= 0 {
+			result = append(result, [2]int64{start, end})
+		}
+	}
+	return result
+}
+
+func unknownOwnerSlots(reply clusterslots) (ranges [][2]int64) {
+	for _, entry := range reply.reply.val.values() {
+		if !reply.useShards {
+			v := entry.values()
+			if len(v) >= 3 {
+				owner := v[2].values()
+				if len(owner) >= 2 && owner[0].string() == "?" {
+					ranges = append(ranges, [2]int64{v[0].intlen, v[1].intlen})
+				}
+			}
+			continue
+		}
+		shardNodes := topologyField(entry, "nodes")
+		for _, node := range shardNodes.values() {
+			role, endpoint := topologyField(node, "role"), topologyField(node, "endpoint")
+			if role.string() == "master" && endpoint.string() == "?" {
+				shardSlots := topologyField(entry, "slots")
+				slots := shardSlots.values()
+				for i := 0; i+1 < len(slots); i += 2 {
+					ranges = append(ranges, [2]int64{slots[i].intlen, slots[i+1].intlen})
+				}
+				break
+			}
+		}
+	}
+	return ranges
 }
 
 // parseSlots - map redis slots for each redis nodes/addresses
