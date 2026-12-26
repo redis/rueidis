@@ -780,7 +780,7 @@ func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode 
 		p := c.connFn(addr, c.opt)
 		cc = connrole{conn: p}
 		c.conns[addr] = cc
-		if mode == RedirectMove && slot != cmds.InitSlot {
+		if c.learnsFrom(prev, slot, mode) {
 			c.routeMoved(slot, addr, p)
 		}
 	} else if prev == cc.conn {
@@ -794,7 +794,9 @@ func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode 
 		p := c.connFn(addr, c.opt)
 		cc = connrole{conn: p}
 		c.conns[addr] = cc
-		if mode == RedirectMove && slot != cmds.InitSlot { // MOVED should always point to the primary.
+		// A same-address reconnect replaces prev even for ReplicaOnly, but
+		// only if the slot still uses the connection that will be closed.
+		if mode == RedirectMove && slot != cmds.InitSlot && c.routedThrough(slot, prev) {
 			c.routeMoved(slot, addr, p)
 		}
 	} else if c.learnsFrom(prev, slot, mode) && !c.routesTo(slot, cc.conn) {
@@ -805,15 +807,17 @@ func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode 
 	return cc.conn
 }
 
-// learnsFrom reports whether a MOVED reply that prev sent for slot should route the slot to a node the client is
-// already connected to. Not with ReplicaOnly, where the slot map points to replicas, which get the writes too, so such
+// learnsFrom reports whether a MOVED reply that prev sent for slot should update the slot's route.
+// Not with ReplicaOnly, where the slot map points to replicas, which get the writes too, so such
 // a MOVED is usually a replica naming its primary. And only while the slot is still routed through prev, for its
 // writes or its reads, so that a late reply doesn't replace a route that another redirect or a refresh has updated
 // since. c.mu must be held, at least for reading.
 func (c *clusterClient) learnsFrom(prev conn, slot uint16, mode RedirectMode) bool {
-	if mode != RedirectMove || slot == cmds.InitSlot || c.replicaOnly() {
-		return false
-	}
+	return mode == RedirectMove && slot != cmds.InitSlot && !c.replicaOnly() && c.routedThrough(slot, prev)
+}
+
+// routedThrough reports whether prev still serves writes or reads for slot. The caller must hold c.mu.
+func (c *clusterClient) routedThrough(slot uint16, prev conn) bool {
 	if c.wslots[slot] == prev {
 		return true
 	}
