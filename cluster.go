@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,20 +29,21 @@ var ErrReplicaSelectorConflictWithReadNodeSelector = errors.New("either set Repl
 var ErrSendToReplicasNotSet = errors.New("SendToReplicas must be set when ReplicaSelector is set")
 
 type clusterClient struct {
-	wslots       [16384]conn
-	retryHandler retryHandler
-	opt          *ClientOption
-	conns        map[string]connrole
-	connFn       connFn
-	stopCh       chan struct{}
-	sc           call
-	rslots       [][]NodeInfo
-	unresolved   [][2]int64 // advertised slot ranges without an online primary
-	mu           sync.RWMutex
-	stop         uint32
-	cmd          Builder
-	retry        bool
-	hasLftm      bool
+	wslots        [16384]conn
+	retryHandler  retryHandler
+	opt           *ClientOption
+	conns         map[string]connrole
+	connFn        connFn
+	stopCh        chan struct{}
+	sc            call
+	rslots        [][]NodeInfo
+	primaryGroups map[string]group // retained only for ReplicaOnly write redirects
+	unresolved    [][2]int64       // advertised slot ranges without an online primary
+	mu            sync.RWMutex
+	stop          uint32
+	cmd           Builder
+	retry         bool
+	hasLftm       bool
 }
 
 // NOTE: connrole and conn must be initialized at the same time
@@ -411,32 +413,10 @@ func (c *clusterClient) _refresh() (err error) {
 		}
 	}
 	if replaced != nil {
-		for _, g := range append(slices.Collect(maps.Values(groups)), replicaGroups...) {
-			hit := false
-			for i := range g.nodes {
-				if _, ok := replaced[g.nodes[i].conn]; ok {
-					hit = true
-					break
-				}
-			}
-			if !hit {
-				continue
-			}
-			for _, slot := range g.slots {
-				for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
-					if cc, ok := replaced[wslots[i]]; ok {
-						wslots[i] = cc
-					}
-					if rslots != nil {
-						for j := range rslots[i] {
-							if cc, ok := replaced[rslots[i][j].conn]; ok {
-								rslots[i][j].conn = cc
-							}
-						}
-					}
-				}
-			}
-		}
+		reconcileReplacedConns(append(slices.Collect(maps.Values(groups)), replicaGroups...), replaced, &wslots, rslots)
+	}
+	if c.replicaOnly() {
+		c.primaryGroups = groups
 	}
 	c.wslots = wslots
 	c.rslots = rslots
@@ -454,6 +434,37 @@ func (c *clusterClient) _refresh() (err error) {
 	}
 
 	return nil
+}
+
+// reconcileReplacedConns publishes the live connections in both route maps
+// and retained node metadata. The refresh caller holds c.mu.
+func reconcileReplacedConns(groups []group, replaced map[conn]conn, wslots *[16384]conn, rslots [][]NodeInfo) {
+	for _, g := range groups {
+		hit := false
+		for i := range g.nodes {
+			if cc, ok := replaced[g.nodes[i].conn]; ok {
+				g.nodes[i].conn = cc
+				hit = true
+			}
+		}
+		if !hit {
+			continue
+		}
+		for _, slot := range g.slots {
+			for i := slot[0]; i <= slot[1] && i >= 0 && i < 16384; i++ {
+				if cc, ok := replaced[wslots[i]]; ok {
+					wslots[i] = cc
+				}
+				if rslots != nil {
+					for j := range rslots[i] {
+						if cc, ok := replaced[rslots[i][j].conn]; ok {
+							rslots[i][j].conn = cc
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 func (c *clusterClient) clusterRefreshConns() []conn {
@@ -703,6 +714,10 @@ func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, 
 		}
 		return ErrNoSlot
 	}
+	return c.pause(ctx)
+}
+
+func (c *clusterClient) pause(ctx context.Context) error {
 	timer := time.NewTimer(noSlotRetryInterval)
 	defer timer.Stop()
 	select {
@@ -875,23 +890,35 @@ retry:
 	if err != nil {
 		return NewErrorResult(err)
 	}
+	from := cc
 	resp = cc.Do(ctx, cmd)
 	if resp.NonRedisError() == errConnExpired {
 		goto retry
 	}
 process:
-	switch addr, mode := c.shouldRefreshRetry(resp.Error(), ctx); mode {
+	switch addr, mode := c.shouldRefreshRetry(resp.Error(), ctx, false); mode {
 	case RedirectMove:
 		redirects++
 		if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 			return resp
 		}
-		ncc := c.redirectOrNew(addr, cc, cmd.Slot(), mode)
+		prev := cc
+		if isUnknownEndpoint(addr) {
+			prev = from // Compare topology with the node that actually sent MOVED ?.
+		}
+		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(cmd), c.replicaOnly() && !cmd.IsReadOnly())
+		if err == ErrNoSlot {
+			return resp
+		}
+		if err != nil {
+			return NewErrorResult(err)
+		}
 	recover1:
 		resp = ncc.Do(ctx, cmd)
 		if resp.NonRedisError() == errConnExpired {
 			goto recover1
 		}
+		from = ncc
 		goto process
 	case RedirectAsk:
 		redirects++
@@ -906,6 +933,7 @@ process:
 			goto recover2
 		}
 		resultsp.Put(results)
+		from = ncc
 		goto process
 	case RedirectRetry:
 		if c.retry && cmd.IsRetryable() {
@@ -1104,21 +1132,22 @@ func (c *clusterClient) doresultfn(
 		ii := cIndexes[i]
 		cm := commands[i]
 		results.s[ii] = resp
-		addr, mode := c.shouldRefreshRetry(resp.Error(), ctx)
+		addr, mode := c.shouldRefreshRetry(resp.Error(), ctx, false)
 		if c.isClosingRedirect(resp) {
 			results.s[ii] = NewErrorResult(ErrClosing)
 		}
 		if mode != RedirectNone {
 			nc := cc
+			unknown := false
 			retryDelay := time.Duration(-1)
 			if mode == RedirectRetry {
 				if !c.retry || !cm.IsRetryable() {
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, cm, resp.Error())
-			} else {
+			} else if unknown = mode == RedirectMove && isUnknownEndpoint(addr); !unknown {
 				nc = c.redirectOrNew(addr, cc, cm.Slot(), mode)
-			}
+			} // else DoMulti finds the slot's new owner once for all such replies.
 			if hasInit && ei < i { // find out if there is a transaction block or not.
 				for mi = i; mi >= 0 && !isMulti(commands[mi]) && !isExec(commands[mi]); mi-- {
 				}
@@ -1127,6 +1156,9 @@ func (c *clusterClient) doresultfn(
 				if mi >= 0 && ei < len(commands) && isMulti(commands[mi]) && isExec(commands[ei]) && resps[mi].val.string() == ok { // a transaction is found.
 					mu.Lock()
 					retries.Redirects++
+					if unknown {
+						retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Slot()), primary: c.replicaOnly() && !cm.IsReadOnly(), index: ii})
+					}
 					nr := retries.m[nc]
 					if nr == nil {
 						nr = retryp.Get(0, len(commands))
@@ -1153,6 +1185,9 @@ func (c *clusterClient) doresultfn(
 			mu.Lock()
 			if mode != RedirectRetry {
 				retries.Redirects++
+			}
+			if unknown {
+				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Slot()), replica: !hasInit && c.toReplica(cm), primary: c.replicaOnly() && !cm.IsReadOnly(), index: ii})
 			}
 			if mode == RedirectRetry && retryDelay >= 0 {
 				retries.RetryDelay = max(retries.RetryDelay, retryDelay)
@@ -1181,7 +1216,8 @@ func (c *clusterClient) doresultfn(
 // aIndexes) stay pinned to the conn that redirectOrNew already selected.
 // A MULTI..EXEC transaction span is moved as a unit to _pick(slot, false)
 // (the primary) so a transaction never splits across two conns.
-func (c *clusterClient) rebucketRetries(retries *connretry) {
+func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool) {
+	targets := resolvedMovedTargets(retries.Unknown)
 	type moved struct {
 		nc     conn
 		cIndex int
@@ -1203,12 +1239,12 @@ func (c *clusterClient) rebucketRetries(retries *connretry) {
 		for i := 0; i < n; {
 			if !isMulti(nr.commands[i]) {
 				cmd := nr.commands[i]
-				var nc conn
-				if cmd.Slot() == cmds.InitSlot {
+				nc := targets[nr.cIndexes[i]]
+				if nc == nil && cmd.Slot() == cmds.InitSlot {
 					nc = prev
 				}
 				if nc == nil {
-					nc = c._pick(cmd.Slot(), c.toReplica(cmd))
+					nc = c._pick(cmd.Slot(), !forcePrimary && c.toReplica(cmd))
 				}
 				if nc == nil || nc == oldConn {
 					keepIdx = append(keepIdx, nr.cIndexes[i])
@@ -1242,7 +1278,15 @@ func (c *clusterClient) rebucketRetries(retries *connretry) {
 					break
 				}
 			}
-			nc := c._pick(spanSlot, false)
+			var nc conn
+			for k := i; k <= j; k++ {
+				if nc = targets[nr.cIndexes[k]]; nc != nil {
+					break
+				}
+			}
+			if nc == nil {
+				nc = c._pick(spanSlot, false)
+			}
 			if nc == nil {
 				nc = oldConn
 			}
@@ -1274,6 +1318,9 @@ func (c *clusterClient) rebucketRetries(retries *connretry) {
 		}
 		nr.cIndexes = append(nr.cIndexes, mv.cIndex)
 		nr.commands = append(nr.commands, mv.cmd)
+	}
+	for _, nr := range retries.m {
+		sort.Sort(retryOrder{nr.cIndexes, nr.commands})
 	}
 }
 
@@ -1334,6 +1381,13 @@ func (c *clusterClient) DoMulti(ctx context.Context, multi ...Completed) []Redis
 	}
 	defer connretryp.Put(retries)
 
+	var held *connretry
+	defer func() {
+		if held != nil {
+			connretryp.Put(held)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
@@ -1362,6 +1416,10 @@ retry:
 	mu.Unlock()
 	c.doretry(ctx, cc1, results, retries, re1, &mu, &wg, attempts, hasInit)
 	wg.Wait()
+	resumed := held != nil && len(held.m) != 0
+	if resumed {
+		restoreHeldRetries(retries, held)
+	}
 
 	if len(retries.m) != 0 {
 		if retries.Redirects > 0 {
@@ -1369,12 +1427,45 @@ retry:
 			if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 				return results.s
 			}
+		}
+		if len(retries.Unknown) != 0 {
+			if err := c.refreshMoved(ctx, retries.Unknown...); err != nil {
+				if err != ErrNoSlot {
+					failMovedTransactions(results.s, multi, err)
+				}
+				removeUnknownRetries(retries)
+				if len(retries.m) == 0 {
+					return results.s
+				}
+				retries.Unknown = resolvedMovedOnly(retries.Unknown)
+			}
+			if held == nil {
+				held = connretryp.Get(0, 0)
+			}
+			holdUnresolvedRetries(retries, held, hasInit)
+			if len(retries.m) == 0 && len(held.m) != 0 {
+				restoreHeldRetries(retries, held)
+				if err := c.waitForOwners(ctx, retries.Unknown...); err != nil {
+					if err != ErrNoSlot {
+						failMovedTransactions(results.s, multi, err)
+					}
+					removeUnknownRetries(retries)
+					if len(retries.m) == 0 {
+						return results.s
+					}
+				}
+			}
+			c.rebucketRetries(retries, hasInit)
+			clear(retries.Unknown)
+			retries.Unknown = retries.Unknown[:0]
+		}
+		if retries.Redirects > 0 || resumed {
 			retries.Redirects = 0
 			goto retry
 		}
 		if retries.RetryDelay >= 0 {
 			c.retryHandler.WaitForRetry(ctx, retries.RetryDelay)
-			c.rebucketRetries(retries)
+			c.rebucketRetries(retries, hasInit)
 			attempts++
 			goto retry
 		}
@@ -1397,44 +1488,58 @@ func fillErrs(n int, err error) (results []RedisResult) {
 }
 
 func (c *clusterClient) doCache(ctx context.Context, cmd Cacheable, ttl time.Duration) (resp RedisResult) {
+	completed := Completed(cmd)
 	attempts := 1
 	redirects := 0
 
 retry:
-	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(Completed(cmd)))
+	cc, err := c.pick(ctx, cmd.Slot(), c.toReplica(completed))
 	if err != nil {
 		return NewErrorResult(err)
 	}
+	from := cc
 	resp = cc.DoCache(ctx, cmd, ttl)
 	if resp.NonRedisError() == errConnExpired {
 		goto retry
 	}
 process:
-	switch addr, mode := c.shouldRefreshRetry(resp.Error(), ctx); mode {
+	switch addr, mode := c.shouldRefreshRetry(resp.Error(), ctx, false); mode {
 	case RedirectMove:
 		redirects++
 		if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 			return resp
 		}
-		ncc := c.redirectOrNew(addr, cc, cmd.Slot(), mode)
+		prev := cc
+		if isUnknownEndpoint(addr) {
+			prev = from // Compare topology with the node that actually sent MOVED ?.
+		}
+		ncc, err := c.redirectTarget(ctx, addr, prev, movedSlot(resp.Error(), cmd.Slot()), mode, c.toReplica(completed), c.replicaOnly() && !completed.IsReadOnly())
+		if err == ErrNoSlot {
+			return resp
+		}
+		if err != nil {
+			return NewErrorResult(err)
+		}
 	recover:
 		resp = ncc.DoCache(ctx, cmd, ttl)
 		if resp.NonRedisError() == errConnExpired {
 			goto recover
 		}
+		from = ncc
 		goto process
 	case RedirectAsk:
 		redirects++
 		if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 			return resp
 		}
-		results := c.askingMultiCache(c.redirectOrNew(addr, cc, cmd.Slot(), mode), ctx, []CacheableTTL{CT(cmd, ttl)})
+		from = c.redirectOrNew(addr, cc, cmd.Slot(), mode)
+		results := c.askingMultiCache(from, ctx, []CacheableTTL{CT(cmd, ttl)})
 		resp = results.s[0]
 		resultsp.Put(results)
 		goto process
 	case RedirectRetry:
 		if c.retry {
-			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, Completed(cmd), resp.Error())
+			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, completed, resp.Error())
 			if shouldRetry {
 				attempts++
 				goto retry
@@ -1680,24 +1785,28 @@ func (c *clusterClient) resultcachefn(
 		ii := cIndexes[i]
 		cm := commands[i]
 		results.s[ii] = resp
-		addr, mode := c.shouldRefreshRetry(resp.Error(), ctx)
+		addr, mode := c.shouldRefreshRetry(resp.Error(), ctx, false)
 		if c.isClosingRedirect(resp) {
 			results.s[ii] = NewErrorResult(ErrClosing)
 		}
 		if mode != RedirectNone {
 			nc := cc
+			unknown := false
 			retryDelay := time.Duration(-1)
 			if mode == RedirectRetry {
 				if !c.retry {
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, Completed(cm.Cmd), resp.Error())
-			} else {
+			} else if unknown = mode == RedirectMove && isUnknownEndpoint(addr); !unknown {
 				nc = c.redirectOrNew(addr, cc, cm.Cmd.Slot(), mode)
-			}
+			} // else DoMultiCache finds the slot's new owner once for all such replies.
 			mu.Lock()
 			if mode != RedirectRetry {
 				retries.Redirects++
+			}
+			if unknown {
+				retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Cmd.Slot()), replica: c.toReplica(Completed(cm.Cmd)), index: ii})
 			}
 			if mode == RedirectRetry && retryDelay >= 0 {
 				retries.RetryDelay = max(retries.RetryDelay, retryDelay)
@@ -1724,6 +1833,7 @@ func (c *clusterClient) resultcachefn(
 // Cacheable commands never contain MULTI/EXEC so the transaction pinning
 // is omitted, but the ASK-preservation and empty-bucket cleanup match.
 func (c *clusterClient) rebucketRetriesCache(retries *connretrycache) {
+	targets := resolvedMovedTargets(retries.Unknown)
 	type moved struct {
 		nc     conn
 		cIndex int
@@ -1737,7 +1847,10 @@ func (c *clusterClient) rebucketRetriesCache(retries *connretrycache) {
 		keepIdx := nr.cIndexes[:0]
 		keepCmd := nr.commands[:0]
 		for j, cm := range nr.commands {
-			nc := c._pick(cm.Cmd.Slot(), c.toReplica(Completed(cm.Cmd)))
+			nc := targets[nr.cIndexes[j]]
+			if nc == nil {
+				nc = c._pick(cm.Cmd.Slot(), c.toReplica(Completed(cm.Cmd)))
+			}
 			if nc == nil || nc == oldConn {
 				keepIdx = append(keepIdx, nr.cIndexes[j])
 				keepCmd = append(keepCmd, cm)
@@ -1810,6 +1923,13 @@ func (c *clusterClient) DoMultiCache(ctx context.Context, multi ...CacheableTTL)
 	}
 	defer connretrycachep.Put(retries)
 
+	var held *connretrycache
+	defer func() {
+		if held != nil {
+			connretrycachep.Put(held)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
@@ -1838,6 +1958,10 @@ retry:
 	mu.Unlock()
 	c.doretrycache(ctx, cc1, results, retries, re1, &mu, &wg, attempts)
 	wg.Wait()
+	resumed := held != nil && len(held.m) != 0
+	if resumed {
+		restoreHeldCacheRetries(retries, held)
+	}
 
 	if len(retries.m) != 0 {
 		if retries.Redirects > 0 {
@@ -1845,6 +1969,39 @@ retry:
 			if c.opt.ClusterOption.MaxMovedRedirections > 0 && redirects > c.opt.ClusterOption.MaxMovedRedirections {
 				return results.s
 			}
+		}
+		if len(retries.Unknown) != 0 {
+			if err := c.refreshMoved(ctx, retries.Unknown...); err != nil {
+				if err != ErrNoSlot {
+					failUnknownMoved(results.s, err)
+				}
+				removeUnknownCacheRetries(retries)
+				if len(retries.m) == 0 {
+					return results.s
+				}
+				retries.Unknown = resolvedMovedOnly(retries.Unknown)
+			}
+			if held == nil {
+				held = connretrycachep.Get(0, 0)
+			}
+			holdUnresolvedCacheRetries(retries, held)
+			if len(retries.m) == 0 && len(held.m) != 0 {
+				restoreHeldCacheRetries(retries, held)
+				if err := c.waitForOwners(ctx, retries.Unknown...); err != nil {
+					if err != ErrNoSlot {
+						failUnknownMoved(results.s, err)
+					}
+					removeUnknownCacheRetries(retries)
+					if len(retries.m) == 0 {
+						return results.s
+					}
+				}
+			}
+			c.rebucketRetriesCache(retries)
+			clear(retries.Unknown)
+			retries.Unknown = retries.Unknown[:0]
+		}
+		if retries.Redirects > 0 || resumed {
 			retries.Redirects = 0
 			goto retry
 		}
@@ -1871,26 +2028,44 @@ retry:
 	if err != nil {
 		goto ret
 	}
+receive:
 	err = cc.Receive(ctx, subscribe, fn)
 	if err == errConnExpired {
 		goto retry
 	}
-	if addr, mode := c.shouldRefreshRetry(err, ctx); mode != RedirectNone {
+	if addr, mode := c.shouldRefreshRetry(err, ctx, false); mode != RedirectNone {
+		var target conn
 		// Route the slot to the node named by MOVED, so that the retry goes there, or the caller's next attempt when
 		// retries are disabled. With ReplicaOnly the slot map holds replicas; the refresh scheduled by
 		// shouldRefreshRetry updates them.
-		if mode == RedirectMove && !c.replicaOnly() {
+		if mode == RedirectMove && isUnknownEndpoint(addr) {
+			moved := []unknownMoved{{prev: cc, slot: movedSlot(err, subscribe.Slot()), replica: c.toReplica(subscribe)}}
+			if refreshErr := c.waitForOwners(ctx, moved...); refreshErr != nil {
+				if refreshErr != ErrNoSlot {
+					err = refreshErr
+				}
+				goto ret
+			}
+			target = moved[0].target
+		} else if mode == RedirectMove && !c.replicaOnly() {
 			c.redirectOrNew(addr, cc, subscribe.Slot(), mode)
 		}
 		if c.retry {
 			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, subscribe, err)
 			if shouldRetry {
 				attempts++
+				if target != nil {
+					cc = target
+					goto receive
+				}
 				goto retry
 			}
 		}
 	}
 ret:
+	if err != nil && atomic.LoadUint32(&c.stop) != 0 {
+		err = ErrClosing
+	}
 	if err == nil {
 		cmds.PutCompleted(subscribe)
 	}
@@ -1975,7 +2150,7 @@ func (c *clusterClient) Close() {
 	c.mu.RUnlock()
 }
 
-func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context) (addr string, mode RedirectMode) {
+func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context, dedicated bool) (addr string, mode RedirectMode) {
 	if err != nil && err != Nil && err != ErrDoCacheAborted && atomic.LoadUint32(&c.stop) == 0 {
 		if err, ok := err.(*RedisError); ok {
 			if addr, ok = err.IsMoved(); ok {
@@ -1989,12 +2164,484 @@ func (c *clusterClient) shouldRefreshRetry(err error, ctx context.Context) (addr
 			mode = RedirectRetry
 		}
 		// ASK means that the slot is being migrated and is still owned by the node that replied, so the slot
-		// map is right and a refresh has nothing to learn. The MOVED replies after the migration refresh it.
-		if mode != RedirectNone && mode != RedirectAsk {
+		// map is right and a refresh has nothing to learn. Ordinary clients resolve MOVED ? in the
+		// foreground after collecting the batch; dedicated clients only refresh in the background.
+		if mode != RedirectNone && mode != RedirectAsk && (dedicated || ctx.Err() != nil || !(mode == RedirectMove && isUnknownEndpoint(addr))) {
 			c.lazyRefresh()
 		}
 	}
 	return
+}
+
+// redirectTarget resolves MOVED ? through topology rather than installing a connection to "?".
+func (c *clusterClient) redirectTarget(ctx context.Context, addr string, prev conn, slot uint16, mode RedirectMode, replica, primary bool) (conn, error) {
+	if mode != RedirectMove || !isUnknownEndpoint(addr) {
+		return c.redirectOrNew(addr, prev, slot, mode), nil
+	}
+	moved := []unknownMoved{{prev: prev, slot: slot, replica: replica, primary: primary}}
+	if err := c.waitForOwners(ctx, moved...); err != nil {
+		return nil, err
+	}
+	if moved[0].target != nil {
+		return moved[0].target, nil
+	}
+	return c.pick(ctx, slot, false)
+}
+
+// unknownMoved records the slot and the node that returned MOVED ?, and whether the retry reads from replicas.
+type unknownMoved struct {
+	prev    conn
+	target  conn // retained until the retry is dispatched
+	index   int  // original batch index; unused by single-command calls
+	slot    uint16
+	replica bool
+	primary bool
+}
+
+// waitForOwners shares each refresh across all MOVED ? replies in a batch, and waits
+// for a usable route, including the node that replied. DisableRetry permits one refresh.
+func (c *clusterClient) waitForOwners(ctx context.Context, moved ...unknownMoved) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if atomic.LoadUint32(&c.stop) != 0 {
+			return ErrClosing
+		}
+		if err := c.sc.DoNowInterval(ctx, c._refresh, noSlotRetryInterval); err != nil {
+			return err
+		}
+		if c.resolveMoved(moved) {
+			return nil
+		}
+		if !c.retry {
+			return ErrNoSlot
+		}
+		if err := c.pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *clusterClient) resolveMoved(moved []unknownMoved) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	type readRoute struct {
+		prev conn
+		slot uint16
+	}
+	var readTargets map[readRoute]conn
+	ready := true
+	for i := range moved {
+		m := &moved[i]
+		m.target = nil
+		if int(m.slot) >= len(c.wslots) {
+			continue // Keyless commands have no particular owner.
+		}
+		p := c.wslots[m.slot]
+		if m.primary {
+			p = nil
+			for _, g := range c.primaryGroups {
+				for _, r := range g.slots {
+					if int64(m.slot) >= r[0] && int64(m.slot) <= r[1] {
+						p = g.nodes[0].conn
+						break
+					}
+				}
+				if p != nil {
+					break
+				}
+			}
+		}
+		if m.replica && c.rslots != nil {
+			nodes := c.rslots[m.slot]
+			if len(nodes) == 0 {
+				ready = false
+				continue
+			}
+			if readTargets == nil {
+				readTargets = make(map[readRoute]conn)
+			}
+			key := readRoute{prev: m.prev, slot: m.slot}
+			var selected bool
+			if p, selected = readTargets[key]; !selected {
+				p = nodes[selectReadNode(m.slot, nodes, c.opt.ReadNodeSelector)].conn
+				readTargets[key] = p
+			}
+		}
+		// Only the chosen route matters. The previous node can remain another
+		// candidate after failover, for example as a replica of the new primary.
+		if p == nil || (!c.retry && p == m.prev) {
+			ready = false
+			continue
+		}
+		m.target = p
+	}
+	return ready
+}
+
+// MOVED names the slot even when an arbitrary command has none attached.
+func movedSlot(err error, fallback uint16) uint16 {
+	if fallback < 16384 {
+		return fallback
+	}
+	if e, ok := err.(*RedisError); ok {
+		fields := strings.Fields(e.Error())
+		if len(fields) == 3 && fields[0] == "MOVED" {
+			if n, err := strconv.ParseUint(fields[1], 10, 14); err == nil {
+				return uint16(n)
+			}
+		}
+	}
+	return fallback
+}
+
+func (c *clusterClient) refreshMoved(ctx context.Context, moved ...unknownMoved) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if atomic.LoadUint32(&c.stop) != 0 {
+		return ErrClosing
+	}
+	if err := c.sc.DoNowInterval(ctx, c._refresh, noSlotRetryInterval); err != nil {
+		return err
+	}
+	// Resolve independently: one missing route must not block ordinary redirects.
+	c.resolveMoved(moved)
+	if !c.retry {
+		for _, m := range moved {
+			if m.target == nil {
+				return ErrNoSlot
+			}
+		}
+	}
+	return nil
+}
+
+type retryOrder struct {
+	indexes  []int
+	commands []Completed
+}
+
+func (r retryOrder) Len() int           { return len(r.indexes) }
+func (r retryOrder) Less(i, j int) bool { return r.indexes[i] < r.indexes[j] }
+func (r retryOrder) Swap(i, j int) {
+	r.indexes[i], r.indexes[j] = r.indexes[j], r.indexes[i]
+	r.commands[i], r.commands[j] = r.commands[j], r.commands[i]
+}
+
+func failMovedTransactions(results []RedisResult, commands []Completed, failure error) {
+	start := -1
+	for i, cmd := range commands {
+		if isMulti(cmd) {
+			start = i
+		}
+		if isExec(cmd) {
+			start = -1
+		}
+		if e, ok := results[i].Error().(*RedisError); ok {
+			if addr, moved := e.IsMoved(); moved && isUnknownEndpoint(addr) {
+				if start >= 0 {
+					for j := start; j < len(commands); j++ {
+						results[j] = NewErrorResult(failure)
+						if isExec(commands[j]) {
+							break
+						}
+					}
+				} else {
+					results[i] = NewErrorResult(failure)
+				}
+			}
+		}
+	}
+}
+
+func removeUnknownRetries(retries *connretry) {
+	blocked := make(map[int]bool)
+	for _, m := range retries.Unknown {
+		if m.target == nil {
+			blocked[m.index] = true
+		}
+	}
+	for cc, nr := range retries.m {
+		start := -1
+		for i, cmd := range nr.commands {
+			if isMulti(cmd) {
+				start = i
+			}
+			if blocked[nr.cIndexes[i]] && start >= 0 {
+				for j := start; j < len(nr.commands); j++ {
+					blocked[nr.cIndexes[j]] = true
+					if isExec(nr.commands[j]) {
+						break
+					}
+				}
+			}
+			if isExec(cmd) {
+				start = -1
+			}
+		}
+		n := 0
+		for i, index := range nr.cIndexes {
+			if !blocked[index] {
+				nr.cIndexes[n] = index
+				nr.commands[n] = nr.commands[i]
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		if n == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retryp.Put(nr)
+		}
+	}
+}
+
+func removeUnknownCacheRetries(retries *connretrycache) {
+	blocked := make(map[int]bool)
+	for _, m := range retries.Unknown {
+		if m.target == nil {
+			blocked[m.index] = true
+		}
+	}
+	for cc, nr := range retries.m {
+		n := 0
+		for i, index := range nr.cIndexes {
+			if !blocked[index] {
+				nr.cIndexes[n] = index
+				nr.commands[n] = nr.commands[i]
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		if n == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retrycachep.Put(nr)
+		}
+	}
+}
+
+// Hold commands whose slot still has no route. Other slots can follow their
+// redirects before these commands wait again. Same-slot commands stay ordered.
+func holdUnresolvedRetries(retries, held *connretry, hasInit bool) {
+	blocked, slots := unresolvedMoved(retries.Unknown)
+	if len(blocked) == 0 {
+		return
+	}
+	for cc, nr := range retries.m {
+		var dst *retry
+		move := func(index int, cmd Completed, ask bool) {
+			if dst == nil {
+				dst = held.m[cc]
+				if dst == nil {
+					dst = retryp.Get(0, 1)
+					held.m[cc] = dst
+				}
+			}
+			if ask {
+				dst.aIndexes = append(dst.aIndexes, index)
+				dst.cAskings = append(dst.cAskings, cmd)
+			} else {
+				dst.cIndexes = append(dst.cIndexes, index)
+				dst.commands = append(dst.commands, cmd)
+			}
+			blocked[index] = true
+		}
+		n := 0
+		for i, index := range nr.cIndexes {
+			cmd := nr.commands[i]
+			if blocked[index] || slots[cmd.Slot()] || hasInit {
+				move(index, cmd, false)
+			} else {
+				nr.cIndexes[n] = index
+				nr.commands[n] = cmd
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		n = 0
+		for i, index := range nr.aIndexes {
+			cmd := nr.cAskings[i]
+			if blocked[index] || slots[cmd.Slot()] || hasInit {
+				move(index, cmd, true)
+			} else {
+				nr.aIndexes[n] = index
+				nr.cAskings[n] = cmd
+				n++
+			}
+		}
+		nr.aIndexes, nr.cAskings = nr.aIndexes[:n], nr.cAskings[:n]
+		if len(nr.commands) == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retryp.Put(nr)
+		}
+	}
+	kept := retries.Unknown[:0]
+	for _, m := range retries.Unknown {
+		if blocked[m.index] {
+			held.Unknown = append(held.Unknown, m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	retries.Unknown = kept
+}
+
+func restoreHeldRetries(retries, held *connretry) {
+	for cc, nr := range held.m {
+		if dst := retries.m[cc]; dst != nil {
+			dst.cIndexes = append(dst.cIndexes, nr.cIndexes...)
+			dst.commands = append(dst.commands, nr.commands...)
+			dst.aIndexes = append(dst.aIndexes, nr.aIndexes...)
+			dst.cAskings = append(dst.cAskings, nr.cAskings...)
+			retryp.Put(nr)
+		} else {
+			retries.m[cc] = nr
+		}
+		delete(held.m, cc)
+	}
+	retries.Unknown = append(retries.Unknown, held.Unknown...)
+	clear(held.Unknown)
+	held.Unknown = held.Unknown[:0]
+}
+
+func holdUnresolvedCacheRetries(retries, held *connretrycache) {
+	blocked, slots := unresolvedMoved(retries.Unknown)
+	if len(blocked) == 0 {
+		return
+	}
+	for cc, nr := range retries.m {
+		var dst *retrycache
+		move := func(index int, cmd CacheableTTL, ask bool) {
+			if dst == nil {
+				dst = held.m[cc]
+				if dst == nil {
+					dst = retrycachep.Get(0, 1)
+					held.m[cc] = dst
+				}
+			}
+			if ask {
+				dst.aIndexes = append(dst.aIndexes, index)
+				dst.cAskings = append(dst.cAskings, cmd)
+			} else {
+				dst.cIndexes = append(dst.cIndexes, index)
+				dst.commands = append(dst.commands, cmd)
+			}
+			blocked[index] = true
+		}
+		n := 0
+		for i, index := range nr.cIndexes {
+			cmd := nr.commands[i]
+			if blocked[index] || slots[cmd.Cmd.Slot()] {
+				move(index, cmd, false)
+			} else {
+				nr.cIndexes[n] = index
+				nr.commands[n] = cmd
+				n++
+			}
+		}
+		nr.cIndexes, nr.commands = nr.cIndexes[:n], nr.commands[:n]
+		n = 0
+		for i, index := range nr.aIndexes {
+			cmd := nr.cAskings[i]
+			if blocked[index] || slots[cmd.Cmd.Slot()] {
+				move(index, cmd, true)
+			} else {
+				nr.aIndexes[n] = index
+				nr.cAskings[n] = cmd
+				n++
+			}
+		}
+		nr.aIndexes, nr.cAskings = nr.aIndexes[:n], nr.cAskings[:n]
+		if len(nr.commands) == 0 && len(nr.cAskings) == 0 {
+			delete(retries.m, cc)
+			retrycachep.Put(nr)
+		}
+	}
+	kept := retries.Unknown[:0]
+	for _, m := range retries.Unknown {
+		if blocked[m.index] {
+			held.Unknown = append(held.Unknown, m)
+		} else {
+			kept = append(kept, m)
+		}
+	}
+	retries.Unknown = kept
+}
+
+func restoreHeldCacheRetries(retries, held *connretrycache) {
+	for cc, nr := range held.m {
+		if dst := retries.m[cc]; dst != nil {
+			dst.cIndexes = append(dst.cIndexes, nr.cIndexes...)
+			dst.commands = append(dst.commands, nr.commands...)
+			dst.aIndexes = append(dst.aIndexes, nr.aIndexes...)
+			dst.cAskings = append(dst.cAskings, nr.cAskings...)
+			retrycachep.Put(nr)
+		} else {
+			retries.m[cc] = nr
+		}
+		delete(held.m, cc)
+	}
+	retries.Unknown = append(retries.Unknown, held.Unknown...)
+	clear(held.Unknown)
+	held.Unknown = held.Unknown[:0]
+}
+
+func unresolvedMoved(moved []unknownMoved) (map[int]bool, map[uint16]bool) {
+	var blocked map[int]bool
+	var slots map[uint16]bool
+	for _, m := range moved {
+		if m.target == nil {
+			if blocked == nil {
+				blocked = make(map[int]bool)
+				slots = make(map[uint16]bool)
+			}
+			blocked[m.index] = true
+			slots[m.slot] = true
+		}
+	}
+	return blocked, slots
+}
+
+func resolvedMovedOnly(moved []unknownMoved) []unknownMoved {
+	kept := moved[:0]
+	for _, m := range moved {
+		if m.target != nil {
+			kept = append(kept, m)
+		}
+	}
+	clear(moved[len(kept):])
+	return kept
+}
+
+func resolvedMovedTargets(moved []unknownMoved) map[int]conn {
+	if len(moved) == 0 {
+		return nil
+	}
+	targets := make(map[int]conn, len(moved))
+	for _, m := range moved {
+		if m.target != nil {
+			targets[m.index] = m.target
+		}
+	}
+	return targets
+}
+
+// Keep successful and unrelated replies when waiting for unknown MOVED targets fails.
+func failUnknownMoved(results []RedisResult, failure error) {
+	for i, result := range results {
+		if err, ok := result.Error().(*RedisError); ok {
+			if addr, moved := err.IsMoved(); moved && isUnknownEndpoint(addr) {
+				results[i] = NewErrorResult(failure)
+			}
+		}
+	}
+}
+
+// isUnknownEndpoint reports a redirect target that Redis sent as "?", meaning it does not know the node's endpoint.
+func isUnknownEndpoint(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && host == "?"
 }
 
 func (c *clusterClient) isClosingRedirect(resp RedisResult) bool {
@@ -2085,7 +2732,7 @@ retry:
 		resp = NewErrorResult(err)
 	} else {
 		resp = w.Do(ctx, cmd)
-		switch _, mode := c.client.shouldRefreshRetry(resp.Error(), ctx); mode {
+		switch _, mode := c.client.shouldRefreshRetry(resp.Error(), ctx, true); mode {
 		case RedirectRetry:
 			if c.retry && cmd.IsRetryable() && w.Error() == nil {
 				shouldRetry := c.retryHandler.WaitOrSkipRetry(
@@ -2121,7 +2768,7 @@ retry:
 	if w, err := c.acquire(ctx, slot); err == nil {
 		resp = w.DoMulti(ctx, multi...).s
 		for i, r := range resp {
-			_, mode := c.client.shouldRefreshRetry(r.Error(), ctx)
+			_, mode := c.client.shouldRefreshRetry(r.Error(), ctx, true)
 			if mode == RedirectRetry && retryable && w.Error() == nil {
 				shouldRetry := c.retryHandler.WaitOrSkipRetry(
 					ctx, attempts, multi[i], r.Error(),
@@ -2157,7 +2804,7 @@ func (c *dedicatedClusterClient) Receive(ctx context.Context, subscribe Complete
 retry:
 	if w, err = c.acquire(ctx, subscribe.Slot()); err == nil {
 		err = w.Receive(ctx, subscribe, fn)
-		if _, mode := c.client.shouldRefreshRetry(err, ctx); c.retry && mode == RedirectRetry && w.Error() == nil {
+		if _, mode := c.client.shouldRefreshRetry(err, ctx, true); c.retry && mode == RedirectRetry && w.Error() == nil {
 			shouldRetry := c.retryHandler.WaitOrSkipRetry(ctx, attempts, subscribe, err)
 			if shouldRetry {
 				attempts++
