@@ -719,6 +719,53 @@ var _ = Describe("RateLimiter", func() {
 			Expect(res5.Remaining).To(Equal(int64(0)))
 			Expect(res5.RetryAfter).To(BeNumerically(">", 0))
 		})
+
+		It("keeps the partially refilled token after a partial grant on live Redis server", func() {
+			var client rueidis.Client
+			for _, addr := range []string{"127.0.0.1:6379", "127.0.0.1:6378"} {
+				c, err := rueidis.NewClient(rueidis.ClientOption{InitAddress: []string{addr}})
+				if err == nil {
+					if err := c.Do(context.Background(), c.B().Ping().Build()).Error(); err == nil {
+						client = c
+						break
+					}
+					c.Close()
+				}
+			}
+			if client == nil {
+				Skip("cannot connect to live Redis instance")
+			}
+			defer client.Close()
+
+			ctx := context.Background()
+			testKey := fmt.Sprintf("test:gcra:live:partial:%d", time.Now().UnixNano())
+			defer func() {
+				_ = client.Do(ctx, client.B().Del().Key(testKey).Build()).Error()
+			}()
+
+			// One token every 500ms, burst of 2.
+			res1, err := rueidislimiter.ExecGCRAAllowN(ctx, client, testKey, 2, 2, time.Second, 2)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res1.Allowed).To(Equal(int64(2)))
+
+			// After 700ms about 1.4 tokens are available: one whole token
+			// and 0.4 of the next one.
+			time.Sleep(700 * time.Millisecond)
+
+			res2, err := rueidislimiter.ExecGCRAAllowAtMost(ctx, client, testKey, 2, 2, time.Second, 2)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res2.Allowed).To(Equal(int64(1)))
+			// Only the granted token may be charged, so the bucket is not
+			// full again until about 800ms from now, not a whole second.
+			Expect(res2.ResetAfter).To(BeNumerically("<", 900*time.Millisecond))
+
+			// The 0.4 token already refilled counts towards the next one.
+			res3, err := rueidislimiter.ExecGCRAAllowN(ctx, client, testKey, 2, 2, time.Second, 1)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res3.Allowed).To(Equal(int64(0)))
+			Expect(res3.RetryAfter).To(BeNumerically(">", 0))
+			Expect(res3.RetryAfter).To(BeNumerically("<", 450*time.Millisecond))
+		})
 	})
 
 	Describe("GCRA RateLimiterClient APIs", func() {
