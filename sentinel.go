@@ -750,8 +750,10 @@ func (c *sentinelClient) listWatch(cc conn) (master string, replica string, sent
 		if err := cc.Receive(ctx, cmds.SentinelSubscribe, func(event PubSubMessage) {
 			switch event.Channel {
 			case "+sentinel":
-				m := strings.SplitN(event.Message, " ", 4)
-				c.addSentinel(net.JoinHostPort(m[2], m[3]))
+				m := strings.SplitN(event.Message, " ", 7)
+				if m[5] == c.sOpt.Sentinel.MasterSet {
+					c.addSentinel(net.JoinHostPort(m[2], m[3]))
+				}
 			case "+switch-master":
 				m := strings.SplitN(event.Message, " ", 5)
 				if m[0] == c.sOpt.Sentinel.MasterSet {
