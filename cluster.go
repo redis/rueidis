@@ -210,9 +210,11 @@ func clusterRefreshAutoMaxDelay(n int) time.Duration {
 }
 
 type clusterslots struct {
-	addr      string
-	reply     RedisResult
-	useShards bool
+	addr          string
+	reply         RedisResult
+	useShards     bool
+	groups        map[string]group
+	replicaGroups []group
 }
 
 func (s clusterslots) parse(tls bool) (map[string]group, []group) {
@@ -248,7 +250,7 @@ func (c *clusterClient) _refresh() (err error) {
 		return err
 	}
 
-	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
+	groups, replicaGroups := result.groups, result.replicaGroups
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
 		conns[master] = connrole{conn: c.connFn(master, c.opt)}
@@ -481,24 +483,99 @@ func (c *clusterClient) clusterRefreshConns() []conn {
 func (c *clusterClient) refreshConns(pending []conn, batchDelay time.Duration) (result clusterslots, err error) {
 	results := make(chan clusterslots, len(pending))
 	preferShards := c.opt.ClusterOption.PreferClusterShards
+	tls := c.opt.TLSConfig != nil
+	var best clusterslots
+	bestCovered, inflight := -1, 0
+	var wait <-chan time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for i := 0; i < len(pending); i++ {
 		if i&3 == 0 { // batch CLUSTER SLOTS/CLUSTER SHARDS for every 4 connections
+			if bestCovered >= 0 {
+				// An incomplete reply is in hand and the batch is drained; take the most complete one.
+				break
+			}
 			if i > 0 && batchDelay > 0 {
 				time.Sleep(batchDelay)
 			}
 			for j := i; j < i+4 && j < len(pending); j++ {
+				inflight++
 				go func(c conn, timeout time.Duration, preferShards bool) {
 					results <- getClusterSlots(c, timeout, preferShards)
 				}(pending[j], c.opt.ConnWriteTimeout, preferShards)
 			}
 		}
-		result = <-results
+		select {
+		case result = <-results:
+		case <-wait:
+			return best, best.reply.Error()
+		case <-c.stopCh:
+			return result, ErrClosing
+		}
+		inflight--
 		err = result.reply.Error()
-		if len(result.reply.val.values()) != 0 {
+		if len(result.reply.val.values()) == 0 {
+			continue
+		}
+		result.groups, result.replicaGroups = result.parse(tls)
+		covered := servedSlots(result)
+		if covered == 16384 {
+			return result, err
+		}
+		// A node with an older view, such as a primary that was just demoted, may answer
+		// first. Wait for the replies already requested and keep the most complete one.
+		if covered > bestCovered {
+			best, bestCovered = result, covered
+		}
+		if timer == nil {
+			timer = time.NewTimer(noSlotRetryInterval)
+			wait = timer.C
+		}
+		if inflight == 0 {
 			break
 		}
 	}
+	if bestCovered >= 0 {
+		return best, best.reply.Error()
+	}
 	return result, err
+}
+
+// servedSlots measures advertised coverage, not current primary availability.
+// A failing primary still identifies its slots; an unknown endpoint does not.
+func servedSlots(s clusterslots) int {
+	n := 0
+	if !s.useShards {
+		for _, g := range s.groups {
+			for _, r := range g.slots {
+				n += int(r[1] - r[0] + 1)
+			}
+		}
+		return n
+	}
+	for _, shard := range s.reply.val.values() {
+		known := false
+		shardNodes := topologyField(shard, "nodes")
+		for _, node := range shardNodes.values() {
+			role, endpoint := topologyField(node, "role"), topologyField(node, "endpoint")
+			if role.string() == "master" && endpoint.string() != "?" {
+				known = true
+				break
+			}
+		}
+		if known {
+			shardSlots := topologyField(shard, "slots")
+			slots := shardSlots.values()
+			for i := 0; i+1 < len(slots); i += 2 {
+				n += int(slots[i+1].intlen - slots[i].intlen + 1)
+			}
+		}
+	}
+	return n
 }
 
 func (c *clusterClient) single() (conn conn) {
@@ -530,6 +607,17 @@ func parseEndpoint(fallback, endpoint string, port int64) string {
 		return ""
 	}
 	return net.JoinHostPort(endpoint, strconv.FormatInt(port, 10))
+}
+
+// topologyField reads the alternating key/value representation without allocating a map.
+func topologyField(v RedisMessage, key string) RedisMessage {
+	fields := v.values()
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i].string() == key {
+			return fields[i+1]
+		}
+	}
+	return RedisMessage{}
 }
 
 // parseSlots - map redis slots for each redis nodes/addresses
