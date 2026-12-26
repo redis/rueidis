@@ -345,3 +345,21 @@ func TestTSMultiCommandsEmptySelectedLabels(t *testing.T) {
 	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MREVRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
 	adapter.TSMRevRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRevRangeOptions{SelectedLabels: []interface{}{}})
 }
+
+func TestFTSearchWithArgsLimitOffsetWithoutLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	client := mock.NewClient(ctrl)
+	adapter := NewAdapter(client)
+	ctx := context.Background()
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("FT.SEARCH", "idx", "*", "LIMIT", "20", "10")).Return(mock.Result(mock.RedisArray(mock.RedisInt64(0))))
+	adapter.FTSearchWithArgs(ctx, "idx", "*", &FTSearchOptions{LimitOffset: 20})
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("FT.SEARCH", "idx", "*", "LIMIT", "20", "5")).Return(mock.Result(mock.RedisArray(mock.RedisInt64(0))))
+	adapter.FTSearchWithArgs(ctx, "idx", "*", &FTSearchOptions{LimitOffset: 20, Limit: 5})
+
+	client.EXPECT().Do(gomock.Any(), mock.Match("FT.SEARCH", "idx", "*")).Return(mock.Result(mock.RedisArray(mock.RedisInt64(0))))
+	adapter.FTSearchWithArgs(ctx, "idx", "*", &FTSearchOptions{})
+}
