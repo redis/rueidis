@@ -345,3 +345,25 @@ func TestTSMultiCommandsEmptySelectedLabels(t *testing.T) {
 	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MREVRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
 	adapter.TSMRevRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRevRangeOptions{SelectedLabels: []interface{}{}})
 }
+
+func TestScanUnsignedCursor(t *testing.T) {
+	const cursor uint64 = 1 << 63
+	const arg = "9223372036854775808"
+	ctx := context.Background()
+	client := mock.NewClient(gomock.NewController(t))
+	adapter := NewAdapter(client)
+	reply := mock.Result(mock.RedisArray(mock.RedisString("0"), mock.RedisArray()))
+
+	client.EXPECT().Do(ctx, mock.Match("SCAN", arg)).Return(reply)
+	adapter.Scan(ctx, cursor, "", 0)
+	client.EXPECT().Do(ctx, mock.Match("SCAN", arg, "TYPE", "hash")).Return(reply)
+	adapter.ScanType(ctx, cursor, "", 0, "hash")
+	client.EXPECT().Do(ctx, mock.Match("SSCAN", "s", arg)).Return(reply)
+	adapter.SScan(ctx, "s", cursor, "", 0)
+	client.EXPECT().Do(ctx, mock.Match("HSCAN", "h", arg)).Return(reply)
+	adapter.HScan(ctx, "h", cursor, "", 0)
+	client.EXPECT().Do(ctx, mock.Match("HSCAN", "h", arg, "NOVALUES")).Return(reply)
+	adapter.HScanNoValues(ctx, "h", cursor, "", 0)
+	client.EXPECT().Do(ctx, mock.Match("ZSCAN", "z", arg)).Return(reply)
+	adapter.ZScan(ctx, "z", cursor, "", 0)
+}
