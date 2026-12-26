@@ -235,6 +235,9 @@ func readE(i *bufio.Reader) (*RedisMessage, int64, error) {
 }
 
 func readA(i *bufio.Reader, length int64) (*RedisMessage, int64, error) {
+	if length < 0 {
+		return nil, 0, errors.New("received negative aggregate length: " + strconv.FormatInt(length, 10))
+	}
 	var err error
 
 	msgs := make([]RedisMessage, length)

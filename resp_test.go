@@ -782,3 +782,28 @@ func TestStreamToShortWrite(t *testing.T) {
 		}
 	})
 }
+
+func TestReadRESP3NegativeMapLength(t *testing.T) {
+	data := "%-1\r\n"
+	for i := 1; i <= len(data); i++ {
+		_, err := readNextMessage(bufio.NewReader(io.LimitReader(strings.NewReader(data), int64(i))))
+		if i < len(data) {
+			if err == nil {
+				t.Fatalf("unexpected no error: %v", i)
+			}
+		} else {
+			if err == nil || !strings.Contains(err.Error(), "negative aggregate length") {
+				t.Fatalf("expected negative aggregate length error, got %v", err)
+			}
+		}
+	}
+}
+
+func TestReadRESP3NegativeAttributeLength(t *testing.T) {
+	for _, input := range []string{"|-1\r\n+OK\r\n", "%-2\r\n", "*-2\r\n"} {
+		_, err := readNextMessage(bufio.NewReader(strings.NewReader(input)))
+		if err == nil || !strings.Contains(err.Error(), "negative aggregate length") {
+			t.Fatalf("expected negative aggregate length error for %q, got %v", input, err)
+		}
+	}
+}
