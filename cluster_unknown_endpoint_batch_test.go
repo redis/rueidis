@@ -11,7 +11,7 @@ import (
 )
 
 // Slot 15495 ("a") has no owner after this refresh; slot 5061 ("bar") does.
-func round2HalfTopology(withReplica bool) RedisResult {
+func unknownEndpointPartialTopology(withReplica bool) RedisResult {
 	node := func(host string, port int64) RedisMessage {
 		return slicemsg(typeArray, []RedisMessage{strmsg('+', host), {typ: typeInteger, intlen: port}})
 	}
@@ -22,7 +22,7 @@ func round2HalfTopology(withReplica bool) RedisResult {
 	return NewResult(slicemsg(typeArray, []RedisMessage{slicemsg(typeArray, shard)}), nil)
 }
 
-func round2Batch(ctx context.Context, c *clusterClient, cached, write bool) []RedisResult {
+func unknownEndpointBatch(ctx context.Context, c *clusterClient, cached, write bool) []RedisResult {
 	if cached {
 		return c.DoMultiCache(ctx, CT(c.B().Get().Key("bar").Cache(), time.Second), CT(c.B().Get().Key("a").Cache(), time.Second))
 	}
@@ -32,7 +32,7 @@ func round2Batch(ctx context.Context, c *clusterClient, cached, write bool) []Re
 	return c.DoMulti(ctx, c.B().Get().Key("bar").Build(), c.B().Get().Key("a").Build())
 }
 
-func round2Finish(t *testing.T, done <-chan []RedisResult) []RedisResult {
+func awaitUnknownEndpointBatch(t *testing.T, done <-chan []RedisResult) []RedisResult {
 	t.Helper()
 	select {
 	case results := <-done:
@@ -43,7 +43,7 @@ func round2Finish(t *testing.T, done <-chan []RedisResult) []RedisResult {
 	}
 }
 
-func TestMovedRound2ReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		name := "DoMulti"
 		if cached {
@@ -52,11 +52,11 @@ func TestMovedRound2ReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testin
 		t.Run(name, func(t *testing.T) {
 			var queries, primarySends, replicaSends atomic.Int32
 			primaryReached := make(chan struct{})
-			c := reviewMovedClient(t, ClientOption{ReplicaOnly: true}, func() RedisResult {
+			c := newMovedEndpointClient(t, ClientOption{ReplicaOnly: true}, func() RedisResult {
 				if queries.Add(1) == 1 {
 					return slotsResp
 				}
-				return round2HalfTopology(true)
+				return unknownEndpointPartialTopology(true)
 			}, func(dst string, cmd Completed) RedisResult {
 				if cmd.Commands()[1] == "a" {
 					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
@@ -76,7 +76,7 @@ func TestMovedRound2ReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testin
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			done := make(chan []RedisResult, 1)
-			go func() { done <- round2Batch(ctx, c, cached, true) }()
+			go func() { done <- unknownEndpointBatch(ctx, c, cached, true) }()
 			progressed := false
 			select {
 			case <-primaryReached:
@@ -84,7 +84,7 @@ func TestMovedRound2ReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testin
 			case <-time.After(time.Second):
 			}
 			cancel()
-			results := round2Finish(t, done)
+			results := awaitUnknownEndpointBatch(t, done)
 			if !progressed {
 				t.Fatalf("redirect did not reach primary while the other slot was parked: replica=%d primary=%d", replicaSends.Load(), primarySends.Load())
 			}
@@ -101,7 +101,7 @@ func TestMovedRound2ReplicaOnlyWriteReachesPrimaryWhileOtherSlotParked(t *testin
 	}
 }
 
-func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointRetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		name := "DoMulti"
 		if cached {
@@ -111,7 +111,7 @@ func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 			var queries, sends, policyCalls atomic.Int32
 			rounds := make(chan struct{})
 			var once sync.Once
-			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+			c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 				n := queries.Add(1)
 				if n == 1 {
 					return slotsResp
@@ -119,7 +119,7 @@ func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 				if n >= 4 {
 					once.Do(func() { close(rounds) })
 				}
-				return round2HalfTopology(false)
+				return unknownEndpointPartialTopology(false)
 			}, func(_ string, cmd Completed) RedisResult {
 				if cmd.Commands()[1] == "a" {
 					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
@@ -131,7 +131,7 @@ func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			done := make(chan []RedisResult, 1)
-			go func() { done <- round2Batch(ctx, c, cached, false) }()
+			go func() { done <- unknownEndpointBatch(ctx, c, cached, false) }()
 			waited := false
 			select {
 			case <-rounds:
@@ -141,7 +141,7 @@ func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 			case <-time.After(time.Second):
 			}
 			cancel()
-			results := round2Finish(t, done)
+			results := awaitUnknownEndpointBatch(t, done)
 			if !waited {
 				t.Fatal("parked slot did not keep refreshing")
 			}
@@ -158,17 +158,17 @@ func TestMovedRound2RetryPolicyHonoredWhileOtherSlotParked(t *testing.T) {
 	}
 }
 
-type round2RetryObserver struct {
+type unknownEndpointRetryObserver struct {
 	retryHandler
 	waits atomic.Int32
 }
 
-func (r *round2RetryObserver) WaitForRetry(ctx context.Context, d time.Duration) {
+func (r *unknownEndpointRetryObserver) WaitForRetry(ctx context.Context, d time.Duration) {
 	r.waits.Add(1)
 	r.retryHandler.WaitForRetry(ctx, d)
 }
 
-func TestMovedRound2ResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		name := "DoMulti"
 		if cached {
@@ -178,11 +178,11 @@ func TestMovedRound2ResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
 			var queries, sends, lastAttempt atomic.Int32
 			advanced := make(chan struct{})
 			var once sync.Once
-			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+			c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 				if queries.Add(1) == 1 {
 					return slotsResp
 				}
-				return round2HalfTopology(false)
+				return unknownEndpointPartialTopology(false)
 			}, func(_ string, cmd Completed) RedisResult {
 				if cmd.Commands()[1] == "a" {
 					return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
@@ -190,7 +190,7 @@ func TestMovedRound2ResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
 				sends.Add(1)
 				return NewErrorResult(io.EOF)
 			})
-			observer := &round2RetryObserver{retryHandler: newRetryer(func(attempt int, _ Completed, _ error) time.Duration {
+			observer := &unknownEndpointRetryObserver{retryHandler: newRetryer(func(attempt int, _ Completed, _ error) time.Duration {
 				lastAttempt.Store(int32(attempt))
 				if attempt >= 2 {
 					once.Do(func() { close(advanced) })
@@ -202,7 +202,7 @@ func TestMovedRound2ResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			done := make(chan []RedisResult, 1)
-			go func() { done <- round2Batch(ctx, c, cached, false) }()
+			go func() { done <- unknownEndpointBatch(ctx, c, cached, false) }()
 			progressed := false
 			select {
 			case <-advanced:
@@ -210,7 +210,7 @@ func TestMovedRound2ResumedRetryWaitsAndAdvancesAttempt(t *testing.T) {
 			case <-time.After(time.Second):
 			}
 			cancel()
-			results := round2Finish(t, done)
+			results := awaitUnknownEndpointBatch(t, done)
 			if !progressed || lastAttempt.Load() != 2 || observer.waits.Load() == 0 {
 				t.Fatalf("retry policy bypassed: attempt=%d waits=%d sends=%d", lastAttempt.Load(), observer.waits.Load(), sends.Load())
 			}

@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func reviewMovedClient(t *testing.T, opt ClientOption, topology func() RedisResult, reply func(string, Completed) RedisResult) *clusterClient {
+func newMovedEndpointClient(t *testing.T, opt ClientOption, topology func() RedisResult, reply func(string, Completed) RedisResult) *clusterClient {
 	t.Helper()
 	opt.InitAddress = []string{":0"}
 	opt.ClusterOption.PreferInitAddressRefresh = true
@@ -44,12 +44,12 @@ func reviewMovedClient(t *testing.T, opt ClientOption, topology func() RedisResu
 	return c
 }
 
-func TestMovedReviewSameOwnerAfterFailback(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointSameOwnerAfterFailback(t *testing.T) {
 	for name, run := range unknownEndpointOperations() {
 		t.Run(name, func(t *testing.T) {
 			var refreshed atomic.Bool
 			var queries atomic.Int32
-			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+			c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 				if queries.Add(1) > 1 {
 					refreshed.Store(true)
 				}
@@ -71,8 +71,8 @@ func TestMovedReviewSameOwnerAfterFailback(t *testing.T) {
 	}
 }
 
-func TestMovedReviewReplicaOnlyWrite(t *testing.T) {
-	c := reviewMovedClient(t, ClientOption{ReplicaOnly: true}, func() RedisResult { return slotsResp }, func(dst string, _ Completed) RedisResult {
+func TestClusterClientMovedUnknownEndpointReplicaOnlyWrite(t *testing.T) {
+	c := newMovedEndpointClient(t, ClientOption{ReplicaOnly: true}, func() RedisResult { return slotsResp }, func(dst string, _ Completed) RedisResult {
 		if dst != "127.0.0.1:0" {
 			return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
 		}
@@ -85,12 +85,12 @@ func TestMovedReviewReplicaOnlyWrite(t *testing.T) {
 	}
 }
 
-func TestMovedReviewSingleReadUsesKnownReplica(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointSingleReadUsesKnownReplica(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(fmt.Sprint(cached), func(t *testing.T) {
 			var queries atomic.Int32
 			replicaOnly := NewResult(slicemsg(typeArray, []RedisMessage{testShard([][2]int64{{0, 16383}}, testShardNode{endpoint: "127.0.0.1", role: "master", health: "fail", port: 0}, testShardNode{endpoint: "127.0.1.1", role: "replica", health: "online", port: 1})}), nil)
-			c := reviewMovedClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult { queries.Add(1); return slotsResp }, func(dst string, _ Completed) RedisResult { return NewResult(strmsg('+', dst), nil) })
+			c := newMovedEndpointClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult { queries.Add(1); return slotsResp }, func(dst string, _ Completed) RedisResult { return NewResult(strmsg('+', dst), nil) })
 			// The first replica redirects; the refresh publishes a readable replica but no writable primary.
 			first := c._pick(15495, true).(*mockConn)
 			first.DoFn = func(Completed) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) }
@@ -121,9 +121,9 @@ func TestMovedReviewSingleReadUsesKnownReplica(t *testing.T) {
 	}
 }
 
-func TestMovedReviewArbitraryUsesRedirectSlot(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointArbitraryUsesRedirectSlot(t *testing.T) {
 	var queries, sends atomic.Int32
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 		if queries.Add(1) == 1 {
 			return slotsResp
 		}
@@ -145,9 +145,9 @@ func TestMovedReviewArbitraryUsesRedirectSlot(t *testing.T) {
 	}
 }
 
-func TestMovedReviewRefreshRateAcrossCalls(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointRefreshRateAcrossCalls(t *testing.T) {
 	var queries, sends atomic.Int32
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult {
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult {
 		sends.Add(1)
 		return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
 	})
@@ -173,9 +173,9 @@ func TestMovedReviewRefreshRateAcrossCalls(t *testing.T) {
 	}
 }
 
-func TestMovedReviewTransactionAndFollowingRead(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointTransactionAndFollowingRead(t *testing.T) {
 	var queries atomic.Int32
-	c := reviewMovedClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult {
+	c := newMovedEndpointClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult {
 		if queries.Add(1) == 1 {
 			return slotsResp
 		}
@@ -204,8 +204,8 @@ func TestMovedReviewTransactionAndFollowingRead(t *testing.T) {
 	}
 }
 
-func TestMovedReviewTransactionTimeout(t *testing.T) {
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { return slotsResp }, func(_ string, cmd Completed) RedisResult {
+func TestClusterClientMovedUnknownEndpointTransactionTimeout(t *testing.T) {
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult { return slotsResp }, func(_ string, cmd Completed) RedisResult {
 		switch cmd.Commands()[0] {
 		case "MULTI":
 			return NewResult(strmsg('+', "OK"), nil)
@@ -225,10 +225,10 @@ func TestMovedReviewTransactionTimeout(t *testing.T) {
 	}
 }
 
-func TestMovedReviewMixedRedirectWriteOrder(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointMixedRedirectWriteOrder(t *testing.T) {
 	var queries atomic.Int32
 	var order []string
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 		if queries.Add(1) == 1 {
 			return slotsResp
 		}
@@ -256,9 +256,9 @@ func TestMovedReviewMixedRedirectWriteOrder(t *testing.T) {
 	}
 }
 
-func TestMovedReviewCanceledBatchStillRefreshes(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointCanceledBatchStillRefreshes(t *testing.T) {
 	var queries atomic.Int32
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) })
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult { queries.Add(1); return slotsResp }, func(string, Completed) RedisResult { return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil) })
 
 	before := queries.Load()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -273,12 +273,12 @@ func TestMovedReviewCanceledBatchStillRefreshes(t *testing.T) {
 	}
 }
 
-func TestMovedReviewOrdinaryRedirectSurvivesRefreshError(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointOrdinaryRedirectSurvivesRefreshError(t *testing.T) {
 	for _, kind := range []string{"MOVED", "ASK"} {
 		t.Run(kind, func(t *testing.T) {
 			var queries atomic.Int32
 			failed := errors.New("topology unavailable")
-			c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+			c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 				if queries.Add(1) == 1 {
 					return slotsResp
 				}
@@ -305,7 +305,7 @@ func TestMovedReviewOrdinaryRedirectSurvivesRefreshError(t *testing.T) {
 	}
 }
 
-func TestMovedReviewMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		for _, heals := range []bool{false, true} {
 			t.Run(fmt.Sprintf("cached=%v/heals=%v", cached, heals), func(t *testing.T) {
@@ -313,7 +313,7 @@ func TestMovedReviewMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
 				topology := func(last int64) RedisResult {
 					return NewResult(slicemsg(typeArray, []RedisMessage{slicemsg(typeArray, []RedisMessage{{typ: typeInteger, intlen: 0}, {typ: typeInteger, intlen: last}, slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.4.1"), {typ: typeInteger, intlen: 0}})})}), nil)
 				}
-				c := reviewMovedClient(t, ClientOption{}, func() RedisResult {
+				c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult {
 					n := queries.Add(1)
 					if n == 1 {
 						return slotsResp
@@ -370,10 +370,10 @@ func TestMovedReviewMissingRouteDoesNotBlockOtherSlot(t *testing.T) {
 	}
 }
 
-func TestMovedReviewDisableRetryPartialResolutionKeepsSelectorChoice(t *testing.T) {
+func TestClusterClientMovedUnknownEndpointDisableRetryPartialResolutionKeepsSelectorChoice(t *testing.T) {
 	var queries, selections, wrongTarget atomic.Int32
 	partial := NewResult(slicemsg(typeArray, []RedisMessage{slicemsg(typeArray, []RedisMessage{{typ: typeInteger, intlen: 8192}, {typ: typeInteger, intlen: 16383}, slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.2.1"), {typ: typeInteger, intlen: 0}}), slicemsg(typeArray, []RedisMessage{strmsg('+', "127.0.3.1"), {typ: typeInteger, intlen: 1}})})}), nil)
-	c := reviewMovedClient(t, ClientOption{DisableRetry: true, SendToReplicas: func(Completed) bool { return true }, ReadNodeSelector: func(uint16, []NodeInfo) int {
+	c := newMovedEndpointClient(t, ClientOption{DisableRetry: true, SendToReplicas: func(Completed) bool { return true }, ReadNodeSelector: func(uint16, []NodeInfo) int {
 		if queries.Load() == 1 {
 			return 0
 		}

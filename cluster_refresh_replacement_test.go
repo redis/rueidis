@@ -47,7 +47,7 @@ func TestClusterReplicaOnlyRefreshReconcilesPrimaryConnections(t *testing.T) {
 }
 
 func TestClusterReceivePreservesCleanResultDuringClose(t *testing.T) {
-	c := reviewMovedClient(t, ClientOption{}, func() RedisResult { return slotsResp }, func(string, Completed) RedisResult { return NewResult(strmsg('+', "OK"), nil) })
+	c := newMovedEndpointClient(t, ClientOption{}, func() RedisResult { return slotsResp }, func(string, Completed) RedisResult { return NewResult(strmsg('+', "OK"), nil) })
 	c._pick(15495, false).(*mockConn).ReceiveFn = func(context.Context, Completed, func(PubSubMessage)) error { c.Close(); return nil }
 	if err := c.Receive(context.Background(), c.B().Ssubscribe().Channel("a").Build(), func(PubSubMessage) {}); err != nil {
 		t.Fatalf("clean subscription completion became %v", err)
