@@ -659,8 +659,13 @@ func dial(ctx context.Context, dst string, opt *ClientOption) (conn net.Conn, er
 const redisErrMsgCommandNotAllow = "command is not allowed"
 
 var (
-	// errConnExpired means the wrong connection that ClientOption.ConnLifetime had passed since connecting
+	// errConnExpired indicates a command was not sent because the connection expired.
+	// Clients may retry that command regardless of its retryability.
 	errConnExpired = errors.New("connection is expired")
+	// errConnExpiredInFlight indicates that the connection expired after the
+	// writer took a command. Its execution status is unknown, so the ordinary
+	// retry policy (including DisableRetry and IsRetryable) must apply.
+	errConnExpiredInFlight = errors.New("connection expired with unconfirmed command results")
 )
 
 // toClient keeps a nil concrete client from escaping as a non-nil Client interface.
