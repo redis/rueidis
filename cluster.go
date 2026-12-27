@@ -1145,6 +1145,9 @@ func (c *clusterClient) doresultfn(
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, cm, resp.Error())
+				if retryDelay < 0 {
+					continue
+				}
 			} else if unknown = mode == RedirectMove && isUnknownEndpoint(addr); !unknown {
 				nc = c.redirectOrNew(addr, cc, cm.Slot(), mode)
 			} // else DoMulti finds the slot's new owner once for all such replies.
@@ -1210,13 +1213,18 @@ func (c *clusterClient) doresultfn(
 	return clean
 }
 
-// rebucketRetries re-picks the non-ASK portion of retries.m against the
-// current slot map. Called after WaitForRetry so lazyRefresh has had time to
-// converge on a live replica or the primary. ASK sub-buckets (cAskings /
-// aIndexes) stay pinned to the conn that redirectOrNew already selected.
-// A MULTI..EXEC transaction span is moved as a unit to _pick(slot, false)
-// (the primary) so a transaction never splits across two conns.
-func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool) {
+type retryRouting uint8
+
+const (
+	repickRetryRoutes retryRouting = iota
+	preserveRetryRoutes
+)
+
+// rebucketRetries moves resolved MOVED ? commands to their selected targets.
+// A topology wait preserves other redirects already followed; retry backoff
+// re-picks routes to recover from failed connections. ASK buckets stay pinned.
+// MULTI..EXEC spans always move as a unit.
+func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool, routing retryRouting) {
 	targets := resolvedMovedTargets(retries.Unknown)
 	type moved struct {
 		nc     conn
@@ -1240,6 +1248,9 @@ func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool) {
 			if !isMulti(nr.commands[i]) {
 				cmd := nr.commands[i]
 				nc := targets[nr.cIndexes[i]]
+				if nc == nil && routing == preserveRetryRoutes {
+					nc = oldConn
+				}
 				if nc == nil && cmd.Slot() == cmds.InitSlot {
 					nc = prev
 				}
@@ -1283,6 +1294,9 @@ func (c *clusterClient) rebucketRetries(retries *connretry, forcePrimary bool) {
 				if nc = targets[nr.cIndexes[k]]; nc != nil {
 					break
 				}
+			}
+			if nc == nil && routing == preserveRetryRoutes {
+				nc = oldConn
 			}
 			if nc == nil {
 				nc = c._pick(spanSlot, false)
@@ -1416,8 +1430,7 @@ retry:
 	mu.Unlock()
 	c.doretry(ctx, cc1, results, retries, re1, &mu, &wg, attempts, hasInit)
 	wg.Wait()
-	resumed := held != nil && len(held.m) != 0
-	if resumed {
+	if held != nil && len(held.m) != 0 {
 		restoreHeldRetries(retries, held)
 	}
 
@@ -1455,17 +1468,23 @@ retry:
 					}
 				}
 			}
-			c.rebucketRetries(retries, hasInit)
+			// A resolved parked MOVED remains a pending redirect. Merely restoring
+			// parked work must not bypass the retry policy of other commands.
+			retries.Unknown = resolvedMovedOnly(retries.Unknown)
+			if len(retries.Unknown) != 0 {
+				retries.Redirects = max(retries.Redirects, 1)
+			}
+			c.rebucketRetries(retries, hasInit, preserveRetryRoutes)
 			clear(retries.Unknown)
 			retries.Unknown = retries.Unknown[:0]
 		}
-		if retries.Redirects > 0 || resumed {
+		if retries.Redirects > 0 {
 			retries.Redirects = 0
 			goto retry
 		}
 		if retries.RetryDelay >= 0 {
 			c.retryHandler.WaitForRetry(ctx, retries.RetryDelay)
-			c.rebucketRetries(retries, hasInit)
+			c.rebucketRetries(retries, hasInit, repickRetryRoutes)
 			attempts++
 			goto retry
 		}
@@ -1798,6 +1817,9 @@ func (c *clusterClient) resultcachefn(
 					continue
 				}
 				retryDelay = c.retryHandler.RetryDelay(attempts, Completed(cm.Cmd), resp.Error())
+				if retryDelay < 0 {
+					continue
+				}
 			} else if unknown = mode == RedirectMove && isUnknownEndpoint(addr); !unknown {
 				nc = c.redirectOrNew(addr, cc, cm.Cmd.Slot(), mode)
 			} // else DoMultiCache finds the slot's new owner once for all such replies.
@@ -1832,7 +1854,7 @@ func (c *clusterClient) resultcachefn(
 // rebucketRetriesCache mirrors rebucketRetries for the DoMultiCache path.
 // Cacheable commands never contain MULTI/EXEC so the transaction pinning
 // is omitted, but the ASK-preservation and empty-bucket cleanup match.
-func (c *clusterClient) rebucketRetriesCache(retries *connretrycache) {
+func (c *clusterClient) rebucketRetriesCache(retries *connretrycache, routing retryRouting) {
 	targets := resolvedMovedTargets(retries.Unknown)
 	type moved struct {
 		nc     conn
@@ -1848,6 +1870,9 @@ func (c *clusterClient) rebucketRetriesCache(retries *connretrycache) {
 		keepCmd := nr.commands[:0]
 		for j, cm := range nr.commands {
 			nc := targets[nr.cIndexes[j]]
+			if nc == nil && routing == preserveRetryRoutes {
+				nc = oldConn
+			}
 			if nc == nil {
 				nc = c._pick(cm.Cmd.Slot(), c.toReplica(Completed(cm.Cmd)))
 			}
@@ -1958,8 +1983,7 @@ retry:
 	mu.Unlock()
 	c.doretrycache(ctx, cc1, results, retries, re1, &mu, &wg, attempts)
 	wg.Wait()
-	resumed := held != nil && len(held.m) != 0
-	if resumed {
+	if held != nil && len(held.m) != 0 {
 		restoreHeldCacheRetries(retries, held)
 	}
 
@@ -1997,17 +2021,23 @@ retry:
 					}
 				}
 			}
-			c.rebucketRetriesCache(retries)
+			// A resolved parked MOVED remains a pending redirect. Merely restoring
+			// parked work must not bypass the retry policy of other commands.
+			retries.Unknown = resolvedMovedOnly(retries.Unknown)
+			if len(retries.Unknown) != 0 {
+				retries.Redirects = max(retries.Redirects, 1)
+			}
+			c.rebucketRetriesCache(retries, preserveRetryRoutes)
 			clear(retries.Unknown)
 			retries.Unknown = retries.Unknown[:0]
 		}
-		if retries.Redirects > 0 || resumed {
+		if retries.Redirects > 0 {
 			retries.Redirects = 0
 			goto retry
 		}
 		if retries.RetryDelay >= 0 {
 			c.retryHandler.WaitForRetry(ctx, retries.RetryDelay)
-			c.rebucketRetriesCache(retries)
+			c.rebucketRetriesCache(retries, repickRetryRoutes)
 			attempts++
 			goto retry
 		}
