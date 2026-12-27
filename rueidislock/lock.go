@@ -273,14 +273,41 @@ func (m *locker) try(ctx context.Context, cancel context.CancelFunc, name string
 	done := make(chan struct{})
 	monitoring := func(err error, key string, deadline time.Time, csc chan struct{}) {
 		if err == nil {
-			for timer := time.NewTimer(m.interval); err == nil; {
+			timer := time.NewTimer(min(m.interval, time.Until(deadline)))
+			defer timer.Stop()
+			for err == nil {
 				select {
 				case <-ctx.Done():
 					err = ctx.Err()
 				case <-timer.C:
-					deadline = time.Now().Add(m.validity)
-					if err = m.script(ctx, extend, key, val, deadline); err == nil {
-						timer.Reset(m.interval)
+					// A renewal is only valid while the previous lease is still
+					// confirmed. Do not let an unanswered request extend that window.
+					now := time.Now()
+					if !now.Before(deadline) {
+						// If the caller's deadline is due as well, let it propagate
+						// rather than replacing DeadlineExceeded with Canceled.
+						if d, ok := ctx.Deadline(); ok && !d.After(deadline) {
+							<-ctx.Done()
+							err = ctx.Err()
+						} else {
+							err = context.DeadlineExceeded
+						}
+						break
+					}
+					nextDeadline := now.Add(m.validity)
+					renewCtx := ctx
+					cancelRenew := func() {}
+					if d, ok := ctx.Deadline(); !ok || d.After(deadline) {
+						renewCtx, cancelRenew = context.WithDeadline(ctx, deadline)
+					}
+					err = m.script(renewCtx, extend, key, val, nextDeadline)
+					if err == nil {
+						err = renewCtx.Err()
+					}
+					cancelRenew()
+					if err == nil {
+						deadline = nextDeadline
+						timer.Reset(min(m.interval, time.Until(deadline)))
 					}
 				case _, ok := <-csc:
 					if !ok {
