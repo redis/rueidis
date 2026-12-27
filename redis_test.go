@@ -926,8 +926,8 @@ func run(t *testing.T, client Client, cases ...func(*testing.T, Client)) {
 	wg.Add(len(cases))
 	for _, c := range cases {
 		go func() {
+			defer wg.Done()
 			c(t, client)
-			wg.Done()
 		}()
 	}
 	wg.Wait()
