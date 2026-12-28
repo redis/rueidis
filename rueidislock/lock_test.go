@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -395,6 +396,113 @@ func TestLocker_WithContext_AutoExtendConcurrent(t *testing.T) {
 		t.Run("SET PX", func(t *testing.T) {
 			test(t, true, true, nocsc)
 		})
+	}
+}
+
+// blockedRenewalClient simulates an unanswered Redis request without affecting
+// another client's ability to acquire the lock after its original expiry.
+type blockedRenewalClient struct {
+	rueidis.Client
+	blocked  atomic.Bool
+	deadline chan time.Time
+}
+
+func (c *blockedRenewalClient) Do(ctx context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+	if c.blocked.Load() {
+		deadline, _ := ctx.Deadline()
+		select {
+		case c.deadline <- deadline:
+		default:
+		}
+		<-ctx.Done()
+		return rueidis.NewErrorResult(ctx.Err())
+	}
+	return c.Client.Do(ctx, cmd)
+}
+
+func TestLocker_WithContext_CancelAtLastConfirmedExpiry(t *testing.T) {
+	const validity = 3 * time.Second
+	const interval = time.Second
+	blocked := &blockedRenewalClient{deadline: make(chan time.Time, 1)}
+	l, err := NewLocker(LockerOption{
+		ClientOption:   rueidis.ClientOption{InitAddress: address, SelectDB: testDB, DisableCache: true},
+		KeyMajority:    1,
+		KeyValidity:    validity,
+		ExtendInterval: interval,
+		ClientBuilder: func(option rueidis.ClientOption) (rueidis.Client, error) {
+			client, err := rueidis.NewClient(option)
+			blocked.Client = client
+			return blocked, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	other, err := NewLocker(LockerOption{
+		ClientOption:   rueidis.ClientOption{InitAddress: address, SelectDB: testDB, DisableCache: true},
+		KeyMajority:    1,
+		KeyValidity:    validity,
+		ExtendInterval: interval,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	name := strconv.Itoa(rand.Int())
+	held, release, err := l.WithContext(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	latestExpiry := time.Now().Add(validity)
+	blocked.blocked.Store(true)
+
+	select {
+	case deadline := <-blocked.deadline:
+		if deadline.After(latestExpiry) {
+			t.Errorf("renewal request may outlive the last confirmed expiry: %v > %v", deadline, latestExpiry)
+		}
+	case <-time.After(2 * interval):
+		t.Fatal("expected a renewal attempt")
+	}
+
+	wait, cancelWait := context.WithTimeout(context.Background(), 2*validity)
+	defer cancelWait()
+	_, releaseOther, err := other.WithContext(wait, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOther()
+	select {
+	case <-held.Done():
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("previous holder still active after another client acquired the expired lock")
+	}
+}
+
+func TestLocker_WithContext_CancelAtExpiryBeforeNextRenewal(t *testing.T) {
+	l, err := NewLocker(LockerOption{
+		ClientOption:   rueidis.ClientOption{InitAddress: address, SelectDB: testDB, DisableCache: true},
+		KeyMajority:    1,
+		KeyValidity:    time.Second,
+		ExtendInterval: 4 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	held, release, err := l.WithContext(context.Background(), strconv.Itoa(rand.Int()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	select {
+	case <-held.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("lock context is still active after the confirmed expiry")
 	}
 }
 
