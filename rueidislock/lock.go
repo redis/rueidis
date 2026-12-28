@@ -394,12 +394,16 @@ func (m *locker) WithContext(src context.Context, name string) (context.Context,
 			return nil, nil, ErrLockerClosed
 		}
 		ctx, cancel := context.WithCancel(src)
-		if cancel, err := m.try(ctx, cancel, name, g, false); err == nil {
+		var err error
+		if cancel, err = m.try(ctx, cancel, name, g, false); err == nil {
 			return ctx, cancel, nil
 		}
 		cancel()
 		var timeout <-chan time.Time
-		if m.nocsc {
+		// A failure other than ErrNotLocked (e.g. Redis is unreachable) produces no
+		// client-side caching invalidation even when the lock is free, so retry on
+		// a timer as in the nocsc path instead of waiting on g.ch indefinitely.
+		if m.nocsc || !errors.Is(err, ErrNotLocked) {
 			timeout = time.After(m.timeout)
 		}
 		select {

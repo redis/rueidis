@@ -2,11 +2,14 @@ package rueidislock
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"math/rand"
+	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -865,6 +868,56 @@ func TestLocker_Flush(t *testing.T) {
 		t.Run("SET PX", func(t *testing.T) {
 			test(t, true, true, nocsc)
 		})
+	}
+}
+
+func TestLocker_WithContext_RetryAfterOutage(t *testing.T) {
+	var down atomic.Bool
+	var last atomic.Pointer[net.Conn]
+	locker, err := NewLocker(LockerOption{
+		ClientOption: rueidis.ClientOption{
+			InitAddress:       address,
+			SelectDB:          testDB,
+			ForceSingleClient: true,
+			DialCtxFn: func(ctx context.Context, addr string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
+				if down.Load() {
+					return nil, errors.New("connection refused")
+				}
+				conn, err := d.DialContext(ctx, "tcp", addr)
+				if err == nil {
+					last.Store(&conn)
+				}
+				return conn, err
+			},
+		},
+		KeyMajority: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+
+	// Redis is unreachable when WithContext is first called.
+	down.Store(true)
+	if conn := last.Load(); conn != nil {
+		(*conn).Close()
+	}
+	// Let the disconnect invalidation fire before WithContext registers its gate.
+	time.Sleep(200 * time.Millisecond)
+	time.AfterFunc(300*time.Millisecond, func() { down.Store(false) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, lcancel, err := locker.WithContext(ctx, "free-lock-after-outage")
+	if err == nil {
+		lcancel()
+	}
+	if err != nil {
+		t.Fatalf("WithContext failed after Redis recovered: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("WithContext waited %v for a free lock after a 300ms outage", elapsed)
 	}
 }
 
