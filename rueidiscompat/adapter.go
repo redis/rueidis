@@ -6309,8 +6309,13 @@ func (c *Compat) FTSearchWithArgs(ctx context.Context, index string, query strin
 			}
 		}
 		// [LIMIT offset num]
-		if options.LimitOffset >= 0 && options.Limit > 0 {
-			_cmd = cmds.Incomplete(cmds.FtSearchQuery(_cmd).Limit().OffsetNum(int64(options.LimitOffset), int64(options.Limit)))
+		limit := options.Limit
+		if options.LimitOffset > 0 && limit == 0 {
+			// Like go-redis, use the server default page size so the offset is not dropped.
+			limit = 10
+		}
+		if options.LimitOffset >= 0 && limit > 0 {
+			_cmd = cmds.Incomplete(cmds.FtSearchQuery(_cmd).Limit().OffsetNum(int64(options.LimitOffset), int64(limit)))
 		}
 		// [PARAMS nargs name value [ name value ...]]
 		if options.Params != nil {
