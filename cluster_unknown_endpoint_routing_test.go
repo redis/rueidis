@@ -405,3 +405,142 @@ func TestClusterClientMovedUnknownEndpointDisableRetryPartialResolutionKeepsSele
 		t.Fatalf("queries=%d selections=%d wrong-target=%d", queries.Load(), selections.Load(), wrongTarget.Load())
 	}
 }
+
+func TestClusterClientTransactionRetryReplaysSuccessfulFollowingReads(t *testing.T) {
+	for _, redirect := range []string{"unknown failback", "unknown new primary", "MOVED", "ASK"} {
+		t.Run(redirect, func(t *testing.T) {
+			var writes, reads, increments atomic.Int32
+			var queries atomic.Int32
+			c := newMovedEndpointClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult {
+				if queries.Add(1) == 1 || redirect == "unknown failback" {
+					return slotsResp
+				}
+				return slotsMultiResp
+			}, func(_ string, cmd Completed) RedisResult {
+				switch cmd.Commands()[0] {
+				case "MULTI", "ASKING":
+					return NewResult(strmsg('+', "OK"), nil)
+				case "SET":
+					if writes.Add(1) == 1 {
+						address := "?:6379"
+						kind := "MOVED"
+						if redirect == "MOVED" || redirect == "ASK" {
+							address = "127.0.2.1:0"
+						}
+						if redirect == "ASK" {
+							kind = "ASK"
+						}
+						return NewResult(strmsg('-', kind+" 15495 "+address), nil)
+					}
+					return NewResult(strmsg('+', "QUEUED"), nil)
+				case "EXEC":
+					if writes.Load() == 1 {
+						return NewResult(strmsg('-', "EXECABORT discarded"), nil)
+					}
+					return NewResult(slicemsg(typeArray, []RedisMessage{strmsg('+', "OK")}), nil)
+				case "GET":
+					reads.Add(1)
+					if writes.Load() <= 1 {
+						return NewResult(strmsg('+', "old"), nil)
+					}
+					return NewResult(strmsg('+', "new"), nil)
+				case "INCR":
+					return NewResult(RedisMessage{typ: typeInteger, intlen: int64(increments.Add(1))}, nil)
+				}
+				t.Fatalf("unexpected command %v", cmd.Commands())
+				return RedisResult{}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			results := c.DoMulti(ctx, c.B().Get().Key("a").Build(), c.B().Multi().Build(), c.B().Set().Key("a").Value("new").Build(), c.B().Exec().Build(), c.B().Get().Key("a").Build(), c.B().Get().Key("a").Build(), c.B().Incr().Key("{a}:counter").Build())
+			if value, err := results[0].ToString(); err != nil || value != "old" {
+				t.Errorf("read before transaction = %q, %v; it must not be replayed", value, err)
+			}
+			for i := 4; i <= 5; i++ {
+				if value, err := results[i].ToString(); err != nil || value != "new" {
+					t.Errorf("following read %d = %q, %v; want replayed value", i, value, err)
+				}
+			}
+			if reads.Load() != 5 {
+				t.Errorf("reads sent %d times, want original and replay for both", reads.Load())
+			}
+			if writes.Load() != 2 || increments.Load() != 1 {
+				t.Errorf("writes=%d increment=%d; only replay the transaction and dependent reads", writes.Load(), increments.Load())
+			}
+		})
+	}
+}
+
+func TestClusterClientTransactionRetryFollowingReadWaitFailure(t *testing.T) {
+	c := newMovedEndpointClient(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }}, func() RedisResult { return unknownEndpointPartialTopology(false) }, func(_ string, cmd Completed) RedisResult {
+		switch cmd.Commands()[0] {
+		case "MULTI":
+			return NewResult(strmsg('+', "OK"), nil)
+		case "EXEC":
+			return NewResult(strmsg('-', "EXECABORT discarded"), nil)
+		case "GET":
+			return NewResult(strmsg('+', "old"), nil)
+		default:
+			return NewResult(strmsg('-', "MOVED 15495 ?:6379"), nil)
+		}
+	})
+	// Start with a route that becomes unavailable on the MOVED refresh.
+	seed := c.conns[":0"].conn
+	c.mu.Lock()
+	c.wslots[15495] = seed
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	results := c.DoMulti(ctx, c.B().Multi().Build(), c.B().Set().Key("a").Value("new").Build(), c.B().Exec().Build(), c.B().Get().Key("a").Build())
+	for i, result := range results {
+		if !errors.Is(result.Error(), context.DeadlineExceeded) {
+			t.Errorf("result %d = %v, want deadline error instead of a stale success", i, result.Error())
+		}
+	}
+}
+
+func TestClusterClientUnknownPrimaryWithoutUsableReplicaWaits(t *testing.T) {
+	operations := unknownEndpointOperations()
+	operations["DoGET"] = func(ctx context.Context, c *clusterClient) []error {
+		return []error{c.Do(ctx, c.B().Get().Key("a").Build()).Error()}
+	}
+	for _, replica := range []string{"absent", "loading", "unknown endpoint"} {
+		t.Run(replica, func(t *testing.T) {
+			for name, run := range operations {
+				t.Run(name, func(t *testing.T) {
+					all := [][2]int64{{0, 16383}}
+					nodes := []testShardNode{{endpoint: "?", role: "master", health: "online", port: 7001}}
+					switch replica {
+					case "loading":
+						nodes = append(nodes, testShardNode{endpoint: "127.0.0.2", role: "replica", health: "loading", port: 7002})
+					case "unknown endpoint":
+						nodes = append(nodes, testShardNode{endpoint: "?", role: "replica", health: "online", port: 7002})
+					}
+					f := &noPrimaryCluster{}
+					f.set(testShard(all, nodes...))
+					c := f.client(t, ClientOption{SendToReplicas: func(cmd Completed) bool { return cmd.IsReadOnly() }})
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					done := make(chan []error, 1)
+					go func() { done <- run(ctx, c) }()
+					select {
+					case errs := <-done:
+						t.Fatalf("advertised online primary lost its slot range: %v", errs)
+					case <-time.After(30 * time.Millisecond):
+					}
+					f.set(testShard(all, testShardNode{endpoint: "127.0.0.1", role: "master", health: "online", port: 7001}))
+					select {
+					case errs := <-done:
+						for _, err := range errs {
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+					case <-time.After(time.Second):
+						t.Fatal("command did not resume after the hostname became known")
+					}
+				})
+			}
+		})
+	}
+}

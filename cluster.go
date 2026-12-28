@@ -38,7 +38,7 @@ type clusterClient struct {
 	sc            call
 	rslots        [][]NodeInfo
 	primaryGroups map[string]group // retained only for ReplicaOnly write redirects
-	unresolved    [][2]int64       // advertised slot ranges without an online primary
+	unresolved    [][2]int64       // advertised slot ranges without a usable primary
 	mu            sync.RWMutex
 	stop          uint32
 	cmd           Builder
@@ -362,6 +362,9 @@ func (c *clusterClient) _refresh() (err error) {
 			rslots = make([][]NodeInfo, 16384)
 		}
 		for _, g := range replicaGroups {
+			if len(g.nodes) == 0 {
+				continue // Retain unresolved slots even when no replica is readable yet.
+			}
 			prepareNodes(g.nodes)
 			selectorNodes := g.nodes
 			if c.opt.ReadNodeSelector != nil {
@@ -582,13 +585,14 @@ func parseSlots(slots RedisMessage, defaultAddr string) map[string]group {
 
 // parseShards - map redis shards for each redis nodes/addresses
 // defaultAddr is needed in case the node does not know its own IP
-// Shards with advertised slots, online replicas, and no online primary are
-// reported in replicaGroups.
+// Shards with advertised slots and no usable primary are reported in replicaGroups
+// when they have readable replicas or an online primary whose endpoint is unknown.
 func parseShards(shards RedisMessage, defaultAddr string, tls bool) (map[string]group, []group) {
 	groups := make(map[string]group, len(shards.values()))
 	var replicaGroups []group
 	for _, v := range shards.values() {
 		m := -1
+		unknownPrimary := false
 		shard, _ := v.AsMap()
 		shardSlots := shard["slots"]
 		shardNodes := shard["nodes"]
@@ -612,6 +616,9 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) (map[string]
 				port = dict["tls-port"].intlen
 			}
 			dictEndpoint := dict["endpoint"]
+			if dictRole := dict["role"]; dictRole.string() == "master" && dictEndpoint.string() == "?" {
+				unknownPrimary = true
+			}
 			if dst := parseEndpoint(defaultAddr, dictEndpoint.string(), port); dst != "" {
 				if dictRole := dict["role"]; dictRole.string() == "master" {
 					m = len(g.nodes)
@@ -622,7 +629,7 @@ func parseShards(shards RedisMessage, defaultAddr string, tls bool) (map[string]
 		if m >= 0 {
 			g.nodes[0], g.nodes[m] = g.nodes[m], g.nodes[0]
 			groups[g.nodes[0].Addr] = g
-		} else if len(g.slots) > 0 && len(g.nodes) > 0 {
+		} else if len(g.slots) > 0 && (len(g.nodes) > 0 || unknownPrimary) {
 			replicaGroups = append(replicaGroups, g)
 		}
 	}
@@ -705,7 +712,7 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 const noSlotRetryInterval = 100 * time.Millisecond
 
 // waitForPrimary pauses before the next refresh when every slot without a route belongs to a
-// shard that has no online primary yet. Nothing has been sent at this point.
+// shard that has no usable primary yet. Nothing has been sent at this point.
 func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, slots ...uint16) error {
 	if !c.retry || !c.unresolvedOnly(slots) {
 		// A refresh or MOVED may have supplied a route since the failed pick.
@@ -738,7 +745,7 @@ func (c *clusterClient) pause(ctx context.Context) error {
 	return nil
 }
 
-// unresolvedOnly reports whether every slot without a primary is advertised by a shard that has no online primary.
+// unresolvedOnly reports whether every slot without a route belongs to an advertised unresolved shard.
 func (c *clusterClient) unresolvedOnly(slots []uint16) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1126,9 +1133,13 @@ func (c *clusterClient) doresultfn(
 ) (clean bool) {
 	mi := -1
 	ei := -1
+	replayedThrough := -1
 	clean = true
 	for i, resp := range resps {
 		clean = clean && resp.NonRedisError() == nil
+		if i <= replayedThrough {
+			continue
+		}
 		ii := cIndexes[i]
 		cm := commands[i]
 		results.s[ii] = resp
@@ -1160,16 +1171,36 @@ func (c *clusterClient) doresultfn(
 					mu.Lock()
 					retries.Redirects++
 					if unknown {
-						retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Slot()), primary: c.replicaOnly() && !cm.IsReadOnly(), index: ii})
+						retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Slot()), primary: c.replicaOnly(), index: ii})
 					}
 					nr := retries.m[nc]
 					if nr == nil {
 						nr = retryp.Get(0, len(commands))
 						retries.m[nc] = nr
 					}
-					for i := mi; i <= ei; i++ {
+					// A following read may have succeeded on the demoted primary
+					// before this transaction was replayed. Resend the contiguous
+					// read suffix on the same primary, but never duplicate a later write.
+					replayedThrough = ei
+					for j := mi + 1; j < ei; j++ {
+						if !commands[j].IsReadOnly() {
+							for replayedThrough+1 < len(commands) && commands[replayedThrough+1].IsReadOnly() {
+								replayedThrough++
+							}
+							break
+						}
+					}
+					for i := mi; i <= replayedThrough; i++ {
 						ii := cIndexes[i]
 						cm := commands[i]
+						results.s[ii] = resps[i]
+						if i > ei {
+							// This reply is no longer valid until its transaction succeeds.
+							results.s[ii] = resp
+							if unknown {
+								retries.Unknown = append(retries.Unknown, unknownMoved{prev: cc, slot: movedSlot(resp.Error(), cm.Slot()), primary: c.replicaOnly(), index: ii})
+							}
+						}
 						if mode == RedirectAsk {
 							nr.aIndexes = append(nr.aIndexes, ii)
 							nr.cAskings = append(nr.cAskings, cm)
@@ -1183,7 +1214,7 @@ func (c *clusterClient) doresultfn(
 				}
 			}
 			if hasInit && mi < i && i < ei && mi >= 0 && isMulti(commands[mi]) {
-				continue // the current cmd is in the processed transaction and has been added to the retries.
+				continue // Preserve replies from malformed or incomplete transaction spans.
 			}
 			mu.Lock()
 			if mode != RedirectRetry {
