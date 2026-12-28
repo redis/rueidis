@@ -2537,7 +2537,7 @@ func (m *clientMock) ExpectRestoreReplace(key string, ttl time.Duration, seriali
 }
 
 func (m *clientMock) ExpectScan(cursor uint64, pattern string, count int64) *ExpectedScan {
-	cmd := m.raw.B().Arbitrary("SCAN", strconv.FormatInt(int64(cursor), 10))
+	cmd := m.raw.B().Arbitrary("SCAN", strconv.FormatUint(cursor, 10))
 	if pattern != "" {
 		cmd = cmd.Args("MATCH", pattern)
 	}
@@ -2550,7 +2550,7 @@ func (m *clientMock) ExpectScan(cursor uint64, pattern string, count int64) *Exp
 }
 
 func (m *clientMock) ExpectScanType(cursor uint64, pattern string, count int64, keyType string) *ExpectedScan {
-	cmd := m.raw.B().Arbitrary("SCAN", strconv.FormatInt(int64(cursor), 10))
+	cmd := m.raw.B().Arbitrary("SCAN", strconv.FormatUint(cursor, 10))
 	if pattern != "" {
 		cmd = cmd.Args("MATCH", pattern)
 	}
@@ -2563,7 +2563,7 @@ func (m *clientMock) ExpectScanType(cursor uint64, pattern string, count int64, 
 }
 
 func (m *clientMock) ExpectHScan(key string, cursor uint64, pattern string, count int64) *ExpectedScan {
-	cmd := m.raw.B().Arbitrary("HSCAN").Keys(key).Args(strconv.FormatInt(int64(cursor), 10))
+	cmd := m.raw.B().Arbitrary("HSCAN").Keys(key).Args(strconv.FormatUint(cursor, 10))
 	if pattern != "" {
 		cmd = cmd.Args("MATCH", pattern)
 	}
@@ -2576,7 +2576,7 @@ func (m *clientMock) ExpectHScan(key string, cursor uint64, pattern string, coun
 }
 
 func (m *clientMock) ExpectSScan(key string, cursor uint64, pattern string, count int64) *ExpectedScan {
-	cmd := m.raw.B().Arbitrary("SSCAN").Keys(key).Args(strconv.FormatInt(int64(cursor), 10))
+	cmd := m.raw.B().Arbitrary("SSCAN").Keys(key).Args(strconv.FormatUint(cursor, 10))
 	if pattern != "" {
 		cmd = cmd.Args("MATCH", pattern)
 	}
@@ -3249,7 +3249,7 @@ func (m *clientMock) ExpectZRevRangeWithScores(key string, start, stop int64) *E
 }
 
 func (m *clientMock) ExpectZScan(key string, cursor uint64, pattern string, count int64) *ExpectedScan {
-	cmdBuilder := m.raw.B().Arbitrary("ZSCAN").Keys(key).Args(strconv.FormatInt(int64(cursor), 10))
+	cmdBuilder := m.raw.B().Arbitrary("ZSCAN").Keys(key).Args(strconv.FormatUint(cursor, 10))
 	if pattern != "" {
 		cmdBuilder = cmdBuilder.Args("MATCH", pattern)
 	}

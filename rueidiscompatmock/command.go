@@ -362,7 +362,7 @@ func (e *ExpectedScan) SetVal(keys []string, cursor uint64) {
 	}
 	e.exp.resultSet = true
 	e.exp.result = mock.Result(mock.RedisArray(
-		mock.RedisString(itoa(int64(cursor))),
+		mock.RedisString(strconv.FormatUint(cursor, 10)),
 		mock.RedisArray(msgs...),
 	))
 }

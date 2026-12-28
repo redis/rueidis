@@ -3649,3 +3649,21 @@ func runCases(t *testing.T, cm ClientMock, cases []func() error) {
 		t.Fatalf("unexpected err %v", err)
 	}
 }
+
+func TestScanUnsignedCursor(t *testing.T) {
+	const cursor uint64 = 1<<64 - 1
+	ctx := context.Background()
+	raw := mock.NewClient(gomock.NewController(t))
+	cm := NewAdapter(raw)
+	rdb := rueidiscompat.NewAdapter(raw)
+
+	cm.ExpectScan(0, "", 0).SetVal(nil, cursor)
+	_, next, err := rdb.Scan(ctx, 0, "", 0).Result()
+	if err != nil || next != cursor {
+		t.Fatalf("got cursor %d, err %v, want %d", next, err, cursor)
+	}
+	cm.ExpectScan(cursor, "", 0).SetVal(nil, 0)
+	if err := rdb.Scan(ctx, next, "", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
