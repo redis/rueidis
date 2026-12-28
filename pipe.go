@@ -530,17 +530,36 @@ func (p *pipe) _background(skipReadWrite bool) {
 	}
 
 	resp := NewErrorResult(err)
+	pending := resp
+	if err == errConnExpired {
+		pending = NewErrorResult(errConnExpiredInFlight)
+	}
 	for p.loadWaits() != 0 {
+		reply := pending
 		select {
 		case <-p.close: // p.queue.NextWriteCmd() can only be called after _backgroundWrite
-			_, _, _ = p.queue.NextWriteCmd()
-		default:
-		}
-		if _, _, ch, resps = p.queue.NextResultCh(); ch != nil {
-			for i := range resps {
-				resps[i] = resp
+			if err == errConnExpired {
+				// Drain commands already taken by the writer first. They may
+				// have executed even if the response was lost.
+				_, _, ch, resps = p.queue.NextResultCh()
+				if ch != nil {
+					break
+				}
+				p.queue.FinishResult()
 			}
-			ch <- resp
+			// Only a command still waiting to be taken by the writer can
+			// safely receive errConnExpired and be replayed unconditionally.
+			_, _, _ = p.queue.NextWriteCmd()
+			_, _, ch, resps = p.queue.NextResultCh()
+			reply = resp
+		default:
+			_, _, ch, resps = p.queue.NextResultCh()
+		}
+		if ch != nil {
+			for i := range resps {
+				resps[i] = reply
+			}
+			ch <- reply
 			p.queue.FinishResult()
 		} else {
 			p.queue.FinishResult()
@@ -627,8 +646,9 @@ func (p *pipe) _backgroundRead() (err error) {
 
 	defer func() {
 		resp := NewErrorResult(err)
-		if e := p.Error(); e == errConnExpired {
-			resp = NewErrorResult(e)
+		if p.Error() == errConnExpired {
+			// A partially fulfilled batch has already reached the server.
+			resp = NewErrorResult(errConnExpiredInFlight)
 		}
 		if err != nil && ff < len(multi) {
 			for ; ff < len(resps); ff++ {

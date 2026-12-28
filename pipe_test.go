@@ -4146,6 +4146,87 @@ func TestConnLifetime(t *testing.T) {
 	})
 }
 
+// A command taken by the pipeline writer may already have executed. Expiry
+// must not report the same retry signal as a command that was never sent.
+func TestConnLifetimeInFlight(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	b := cmds.NewBuilder(cmds.NoSlot)
+
+	t.Run("single", func(t *testing.T) {
+		p, mock, _, closeConn := setup(t, ClientOption{ConnLifetime: time.Hour})
+		defer closeConn()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan RedisResult, 1)
+		go func() {
+			done <- p.Do(ctx, b.Incr().Key("a").Build())
+		}()
+		if err := mock.Expect("INCR", "a").err; err != nil {
+			t.Fatal(err)
+		}
+		p.expired()
+		if err := (<-done).Error(); err == nil || err == errConnExpired {
+			t.Fatalf("in-flight write must not be replayed after expiry: %v", err)
+		}
+		waitPipeClosed(t, p)
+	})
+
+	t.Run("partial batch", func(t *testing.T) {
+		p, mock, _, closeConn := setup(t, ClientOption{ConnLifetime: time.Hour})
+		defer closeConn()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan *redisresults, 1)
+		go func() {
+			done <- p.DoMulti(ctx, b.Incr().Key("a").Build(), b.Incr().Key("b").Build())
+		}()
+		if err := mock.Expect("INCR", "a").Expect("INCR", "b").ReplyInteger(1).err; err != nil {
+			t.Fatal(err)
+		}
+		p.expired()
+		resps := <-done
+		if n, err := resps.s[0].AsInt64(); n != 1 || err != nil {
+			t.Fatalf("lost confirmed response: %d %v", n, err)
+		}
+		if err := resps.s[1].Error(); err == nil || err == errConnExpired {
+			t.Fatalf("unconfirmed write must not be replayed after expiry: %v", err)
+		}
+		waitPipeClosed(t, p)
+	})
+
+	t.Run("drain written and unwritten", func(t *testing.T) {
+		p, _, _, closeConn := setup(t, ClientOption{ConnLifetime: time.Hour})
+		defer closeConn()
+		p.incrWaits()
+		written, err := p.queue.PutOne(context.Background(), b.Incr().Key("a").Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate the writer taking the first command before the connection fails.
+		if _, _, rc := p.queue.NextWriteCmd(); rc != written {
+			t.Fatal("writer did not take the first command")
+		}
+		p.incrWaits()
+		unwritten, err := p.queue.PutOne(context.Background(), b.Incr().Key("b").Build())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.error.Store(errExpired)
+		p.failSync(ErrClosing)
+		a := <-written
+		p.decrWaits()
+		z := <-unwritten
+		p.decrWaits()
+		waitPipeClosed(t, p)
+		if err := a.Error(); err == nil || err == errConnExpired {
+			t.Errorf("writer had taken the command: %v", err)
+		}
+		if err := z.Error(); err != errConnExpired {
+			t.Errorf("unwritten command should remain eligible for replay: %v", err)
+		}
+	})
+}
+
 func TestMultiHalfErr(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
 	p, mock, _, closeConn := setup(t, ClientOption{})
