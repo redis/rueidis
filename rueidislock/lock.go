@@ -211,6 +211,23 @@ func (m *locker) removegate(g *gate, name string) {
 	m.mu.Unlock()
 }
 
+// releasegate drops the reference taken by getgate. It removes the gate when nobody else uses it,
+// otherwise it wakes up another waiter, because a lock was just released.
+func (m *locker) releasegate(g *gate, name string) {
+	m.mu.Lock()
+	if g.w--; g.w == 0 {
+		if m.gates[name] == g {
+			delete(m.gates, name)
+		}
+	} else if m.gates != nil {
+		select {
+		case g.ch <- struct{}{}:
+		default:
+		}
+	}
+	m.mu.Unlock()
+}
+
 func (m *locker) onInvalidations(messages []rueidis.RedisMessage) {
 	if messages == nil {
 		m.mu.RLock()
@@ -253,6 +270,17 @@ func (m *locker) onInvalidations(messages []rueidis.RedisMessage) {
 	}
 }
 
+// The states of who is responsible for releasing the reference of a gate after the lock is released.
+// If try returns the lock to its caller, it is the monitoring of the lock. Otherwise, it is the caller of try,
+// which releases the gate by itself. Releasing it in both cases would leave the gate with a reference count
+// that is lower than the number of its users, and the gate would be removed while it is still in use.
+const (
+	gateUndecided  int32 = iota // try has not returned yet
+	gateHandedOver              // try returned the lock, the monitoring releases the gate
+	gateKept                    // try returned an error, the caller releases the gate
+	gateFinished                // the lock was released before try returned
+)
+
 func (m *locker) try(ctx context.Context, cancel context.CancelFunc, name string, g *gate, force bool) (context.CancelFunc, error) {
 	var err error
 
@@ -269,6 +297,7 @@ func (m *locker) try(ctx context.Context, cancel context.CancelFunc, name string
 	released := int32(0)
 	acquired := int32(0)
 	failures := int32(0)
+	owner := gateUndecided
 
 	done := make(chan struct{})
 	monitoring := func(err error, key string, deadline time.Time, csc chan struct{}) {
@@ -297,18 +326,19 @@ func (m *locker) try(ctx context.Context, cancel context.CancelFunc, name string
 		if released := atomic.AddInt32(&released, 1); released >= m.majority {
 			cancel()
 			if released == m.totalcnt && atomic.LoadInt32(&failures) < m.majority {
-				m.mu.Lock()
-				if g.w--; g.w == 0 {
-					if m.gates[name] == g {
-						delete(m.gates, name)
+				if atomic.CompareAndSwapInt32(&owner, gateUndecided, gateFinished) || atomic.LoadInt32(&owner) == gateKept {
+					// the gate is released by the caller of try, but other waiters still have to know about the released lock.
+					m.mu.RLock()
+					if m.gates != nil {
+						select {
+						case g.ch <- struct{}{}:
+						default:
+						}
 					}
-				} else if m.gates != nil {
-					select {
-					case g.ch <- struct{}{}:
-					default:
-					}
+					m.mu.RUnlock()
+				} else {
+					m.releasegate(g, name)
 				}
-				m.mu.Unlock()
 			}
 			if released == m.totalcnt {
 				close(done)
@@ -353,11 +383,15 @@ func (m *locker) try(ctx context.Context, cancel context.CancelFunc, name string
 		}(i, err)
 	}
 	if canceltm.Stop() && atomic.LoadInt32(&failures) < m.majority {
+		if !atomic.CompareAndSwapInt32(&owner, gateUndecided, gateHandedOver) {
+			m.releasegate(g, name) // the lock has been released already, the monitoring has left the gate to us
+		}
 		return func() {
 			cancel()
 			<-done
 		}, nil
 	}
+	atomic.StoreInt32(&owner, gateKept)
 	<-done
 	if err == nil {
 		err = fmt.Errorf("%w: failed to acquire the majority of keys (%d/%d)", ErrNotLocked, atomic.LoadInt32(&acquired), m.totalcnt)
