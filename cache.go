@@ -2,6 +2,7 @@ package rueidis
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -65,9 +66,15 @@ type adapter struct {
 	mu      sync.RWMutex
 }
 
+// The boundary matters: TTL on "keyP" and PTTL on "key" both concatenate
+// to "keyPTTL". Redis keys can contain any byte, including a separator.
+func adapterKey(key, cmd string) string {
+	return strconv.Itoa(len(key)) + ":" + key + cmd
+}
+
 func (a *adapter) Flight(key, cmd string, ttl time.Duration, now time.Time) (RedisMessage, CacheEntry) {
 	a.mu.RLock()
-	if v := a.store.Get(key + cmd); v.typ != 0 && v.relativePTTL(now) > 0 {
+	if v := a.store.Get(adapterKey(key, cmd)); v.typ != 0 && v.relativePTTL(now) > 0 {
 		a.mu.RUnlock()
 		return v, nil
 	}
@@ -98,7 +105,7 @@ func (a *adapter) Update(key, cmd string, val RedisMessage) (sxat int64) {
 			sxat = flight.xat
 			val.setExpireAt(sxat)
 		}
-		a.store.Set(key+cmd, val)
+		a.store.Set(adapterKey(key, cmd), val)
 		flight.set(val, nil)
 		entries[cmd] = nil
 	}
@@ -120,7 +127,7 @@ func (a *adapter) del(key string) {
 	entries := a.flights[key]
 	for cmd, e := range entries {
 		if e == nil {
-			a.store.Del(key + cmd)
+			a.store.Del(adapterKey(key, cmd))
 			delete(entries, cmd)
 		}
 	}
