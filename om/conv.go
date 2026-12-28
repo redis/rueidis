@@ -50,16 +50,20 @@ type hashConv struct {
 func (r hashConv) ToHash() (fields map[string]string) {
 	fields = make(map[string]string, len(r.factory.fields))
 	for k, f := range r.factory.fields {
-		ref := r.entity.Field(f.idx)
-		if f.conv.ValueToString == nil {
-			if bs, err := json.Marshal(ref.Interface()); err == nil {
-				fields[k] = rueidis.BinaryString(bs)
-			}
-		} else if v, ok := f.conv.ValueToString(ref); ok {
+		if v, ok := r.fieldString(f); ok {
 			fields[k] = v
 		}
 	}
 	return fields
+}
+
+func (r hashConv) fieldString(f fieldConv) (string, bool) {
+	ref := r.entity.Field(f.idx)
+	if f.conv.ValueToString == nil {
+		bs, err := json.Marshal(ref.Interface())
+		return rueidis.BinaryString(bs), err == nil
+	}
+	return f.conv.ValueToString(ref)
 }
 
 func (r hashConv) FromHash(fields map[string]string) error {
@@ -68,16 +72,12 @@ func (r hashConv) FromHash(fields map[string]string) error {
 		if !ok {
 			continue
 		}
-		if f.conv.StringToValue == nil {
+		if f.conv.SetString == nil {
 			if err := json.Unmarshal(unsafe.Slice(unsafe.StringData(v), len(v)), r.entity.Field(f.idx).Addr().Interface()); err != nil {
 				return err
 			}
-		} else {
-			val, err := f.conv.StringToValue(v)
-			if err != nil {
-				return err
-			}
-			r.entity.Field(f.idx).Set(val)
+		} else if err := f.conv.SetString(r.entity.Field(f.idx), v); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -85,7 +85,7 @@ func (r hashConv) FromHash(fields map[string]string) error {
 
 type converter struct {
 	ValueToString func(value reflect.Value) (string, bool)
-	StringToValue func(value string) (reflect.Value, error)
+	SetString     func(dst reflect.Value, value string) error
 }
 
 var converters = struct {
@@ -101,12 +101,13 @@ var converters = struct {
 				}
 				return strconv.FormatInt(value.Elem().Int(), 10), true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
+			SetString: func(dst reflect.Value, value string) error {
 				v, err := strconv.ParseInt(value, 10, 64)
 				if err != nil {
-					return reflect.Value{}, err
+					return err
 				}
-				return reflect.ValueOf(&v), nil
+				dst.Set(reflect.ValueOf(&v))
+				return nil
 			},
 		},
 		reflect.String: {
@@ -116,8 +117,9 @@ var converters = struct {
 				}
 				return value.Elem().String(), true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				return reflect.ValueOf(&value), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.Set(reflect.ValueOf(&value))
+				return nil
 			},
 		},
 		reflect.Bool: {
@@ -130,14 +132,15 @@ var converters = struct {
 				}
 				return "f", true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
+			SetString: func(dst reflect.Value, value string) error {
 				b := value == "t"
-				return reflect.ValueOf(&b), nil
+				dst.Set(reflect.ValueOf(&b))
+				return nil
 			},
 		},
 		reflect.Struct: {
 			ValueToString: nil,
-			StringToValue: nil,
+			SetString:     nil,
 		},
 	},
 	val: map[reflect.Kind]converter{
@@ -145,20 +148,22 @@ var converters = struct {
 			ValueToString: func(value reflect.Value) (string, bool) {
 				return strconv.FormatInt(value.Int(), 10), true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
+			SetString: func(dst reflect.Value, value string) error {
 				v, err := strconv.ParseInt(value, 10, 64)
 				if err != nil {
-					return reflect.Value{}, err
+					return err
 				}
-				return reflect.ValueOf(v), nil
+				dst.SetInt(v)
+				return nil
 			},
 		},
 		reflect.String: {
 			ValueToString: func(value reflect.Value) (string, bool) {
 				return value.String(), true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				return reflect.ValueOf(value), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.SetString(value)
+				return nil
 			},
 		},
 		reflect.Bool: {
@@ -168,14 +173,14 @@ var converters = struct {
 				}
 				return "f", true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				b := value == "t"
-				return reflect.ValueOf(b), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.SetBool(value == "t")
+				return nil
 			},
 		},
 		reflect.Struct: {
 			ValueToString: nil,
-			StringToValue: nil,
+			SetString:     nil,
 		},
 	},
 	slice: map[reflect.Kind]converter{
@@ -183,9 +188,9 @@ var converters = struct {
 			ValueToString: func(value reflect.Value) (string, bool) {
 				return rueidis.BinaryString(value.Bytes()), true
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				buf := unsafe.Slice(unsafe.StringData(value), len(value))
-				return reflect.ValueOf(buf), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.SetBytes(unsafe.Slice(unsafe.StringData(value), len(value)))
+				return nil
 			},
 		},
 		reflect.Float32: {
@@ -193,8 +198,9 @@ var converters = struct {
 				vs, ok := value.Interface().([]float32)
 				return rueidis.VectorString32(vs), ok
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				return reflect.ValueOf(rueidis.ToVector32(value)), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.Set(reflect.ValueOf(rueidis.ToVector32(value)))
+				return nil
 			},
 		},
 		reflect.Float64: {
@@ -202,13 +208,14 @@ var converters = struct {
 				vs, ok := value.Interface().([]float64)
 				return rueidis.VectorString64(vs), ok
 			},
-			StringToValue: func(value string) (reflect.Value, error) {
-				return reflect.ValueOf(rueidis.ToVector64(value)), nil
+			SetString: func(dst reflect.Value, value string) error {
+				dst.Set(reflect.ValueOf(rueidis.ToVector64(value)))
+				return nil
 			},
 		},
 		reflect.Struct: {
 			ValueToString: nil,
-			StringToValue: nil,
+			SetString:     nil,
 		},
 	},
 }
