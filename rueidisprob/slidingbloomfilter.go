@@ -154,10 +154,9 @@ local nextFilterKey = KEYS[2]
 local counterKey = KEYS[3]
 local nextCounterKey = KEYS[4]
 
-redis.call('RENAME', nextFilterKey, filterKey)
-redis.call('RENAME', nextCounterKey, counterKey)
-redis.call('SET', nextFilterKey, "")
-redis.call('SET', nextCounterKey, 0)
+redis.call('MSET', filterKey, "", counterKey, 0, nextFilterKey, "", nextCounterKey, 0)
+
+return 1
 `
 
 	// Redis key suffixes

@@ -939,6 +939,72 @@ func TestSlidingBloomFilterReset(t *testing.T) {
 		}
 	})
 
+	t.Run("reset clears added items", func(t *testing.T) {
+		client, flushAllAndClose, err := setupRedis7Cluster()
+		if err != nil {
+			t.Error(err)
+		}
+		defer func() {
+			err := flushAllAndClose()
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+
+		bf, err := NewSlidingBloomFilter(client, "test", 100, 0.05, time.Minute)
+		if err != nil {
+			t.Error(err)
+		}
+
+		err = bf.Add(context.Background(), "1")
+		if err != nil {
+			t.Error(err)
+		}
+
+		err = bf.Reset(context.Background())
+		if err != nil {
+			t.Error(err)
+		}
+
+		exists, err := bf.Exists(context.Background(), "1")
+		if err != nil {
+			t.Error(err)
+		}
+		if exists {
+			t.Error("Key should not exist after reset")
+		}
+
+		count, err := bf.Count(context.Background())
+		if err != nil {
+			t.Error(err)
+		}
+		if count != 0 {
+			t.Errorf("Count should be 0 after reset, got %d", count)
+		}
+
+		// The filter keeps working after the reset
+		err = bf.Add(context.Background(), "2")
+		if err != nil {
+			t.Error(err)
+		}
+
+		exists, err = bf.Exists(context.Background(), "2")
+		if err != nil {
+			t.Error(err)
+		}
+		if !exists {
+			t.Error("Key should exist after it is added again")
+		}
+
+		count, err = bf.Count(context.Background())
+		if err != nil {
+			t.Error(err)
+		}
+		if count != 1 {
+			t.Errorf("Count should be 1, got %d", count)
+		}
+	})
+
 	t.Run("reset does not exist", func(t *testing.T) {
 		client, flushAllAndClose, err := setupRedis7Cluster()
 		if err != nil {
