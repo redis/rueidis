@@ -371,6 +371,7 @@ func _newPipe(ctx context.Context, connFn func(context.Context) (net.Conn, error
 				f: func(ctx context.Context) (p *pipe, err error) {
 					return _newPipe(ctx, connFn, option, true, nobg)
 				},
+				parent: p,
 			}
 		}
 	}
@@ -2120,38 +2121,61 @@ func (p *pipe) expired() {
 }
 
 type r2p struct {
-	f func(context.Context) (p *pipe, err error) // func to build pipe for resp2 pubsub
-	p *pipe                                      // internal pipe for resp2 pubsub only
-	m sync.RWMutex
+	f      func(context.Context) (p *pipe, err error) // func to build pipe for resp2 pubsub
+	p      *pipe                                      // internal pipe for resp2 pubsub only
+	parent *pipe                                      // the RESP2 command pipe that owns this r2p
+	m      sync.RWMutex
+	closed bool
 }
 
-func (r *r2p) pipe(ctx context.Context) (r2p *pipe) {
+func (r *r2p) pipe(ctx context.Context) (p *pipe) {
 	r.m.RLock()
-	r2p = r.p
+	p = r.p
+	closed := r.closed
 	r.m.RUnlock()
-	if r2p == nil {
-		r.m.Lock()
-		if r.p != nil {
-			r2p = r.p
-		} else {
-			var err error
-			if r2p, err = r.f(ctx); err != nil {
-				r2p = epipeFn(err)
-			} else {
-				r.p = r2p
-			}
-		}
-		r.m.Unlock()
+	if p != nil && (closed || p.Error() == nil) {
+		return p
 	}
-	return r2p
+
+	r.m.Lock()
+	if r.closed || (r.parent != nil && r.parent.Error() != nil) {
+		p = r.p
+		r.m.Unlock()
+		if p != nil {
+			return p
+		}
+		if r.parent != nil {
+			return epipeFn(r.parent.Error())
+		}
+		return deadFn()
+	}
+	if r.p != nil && r.p.Error() == nil {
+		p = r.p
+		r.m.Unlock()
+		return p
+	}
+	old := r.p
+	var err error
+	if p, err = r.f(ctx); err != nil {
+		r.m.Unlock()
+		return epipeFn(err)
+	}
+	r.p = p
+	r.m.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	return p
 }
 
 func (r *r2p) Close() {
-	r.m.RLock()
-	if r.p != nil {
-		r.p.Close()
+	r.m.Lock()
+	r.closed = true
+	p := r.p
+	r.m.Unlock()
+	if p != nil {
+		p.Close()
 	}
-	r.m.RUnlock()
 }
 
 type pshks struct {
