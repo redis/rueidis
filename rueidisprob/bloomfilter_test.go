@@ -226,6 +226,63 @@ func TestNewBloomFilterError(t *testing.T) {
 	})
 }
 
+func TestNumberOfBloomFilterHashFunctions(t *testing.T) {
+	for _, c := range []struct {
+		falsePositiveRate float64
+		hashIterations    uint
+	}{
+		{falsePositiveRate: 0.05, hashIterations: 4},
+		{falsePositiveRate: 0.5, hashIterations: 1},
+		{falsePositiveRate: 0.71, hashIterations: 1},
+		{falsePositiveRate: 0.8, hashIterations: 1},
+		{falsePositiveRate: 0.99, hashIterations: 1},
+	} {
+		size := numberOfBloomFilterBits(100, c.falsePositiveRate)
+		if v := numberOfBloomFilterHashFunctions(size, 100); v != c.hashIterations {
+			t.Errorf("Hash iterations of false positive rate %v is %d, not %d", c.falsePositiveRate, v, c.hashIterations)
+		}
+	}
+}
+
+func TestBloomFilterHighFalsePositiveRate(t *testing.T) {
+	client, flushAllAndClose, err := setupRedis7Cluster()
+	if err != nil {
+		t.Error(err)
+	}
+	defer func() {
+		err := flushAllAndClose()
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+
+	bf, err := NewBloomFilter(client, "test", 100, 0.8)
+	if err != nil {
+		t.Error(err)
+	}
+
+	err = bf.Add(context.Background(), "1")
+	if err != nil {
+		t.Error(err)
+	}
+
+	exists, err := bf.Exists(context.Background(), "1")
+	if err != nil {
+		t.Error(err)
+	}
+	if !exists {
+		t.Error("Key 1 does not exist")
+	}
+
+	count, err := bf.Count(context.Background())
+	if err != nil {
+		t.Error(err)
+	}
+	if count != 1 {
+		t.Error("Count is not 1")
+	}
+}
+
 func TestBloomFilterAdd(t *testing.T) {
 	client, flushAllAndClose, err := setupRedis7Cluster()
 	if err != nil {

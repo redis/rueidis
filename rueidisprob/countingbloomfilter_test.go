@@ -122,6 +122,51 @@ func TestNewCountingBloomFilterError(t *testing.T) {
 	})
 }
 
+func TestCountingBloomFilterHighFalsePositiveRate(t *testing.T) {
+	client, flushAllAndClose, err := setupRedis7Cluster()
+	if err != nil {
+		t.Error(err)
+	}
+	defer func() {
+		err := flushAllAndClose()
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+
+	bf, err := NewCountingBloomFilter(client, "test", 100, 0.8)
+	if err != nil {
+		t.Error(err)
+	}
+
+	err = bf.Add(context.Background(), "1")
+	if err != nil {
+		t.Error(err)
+	}
+
+	// Remove must not run without hash iterations: its script would never return
+	exists, err := bf.Exists(context.Background(), "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatal("Key 1 does not exist")
+	}
+
+	err = bf.Remove(context.Background(), "1")
+	if err != nil {
+		t.Error(err)
+	}
+
+	exists, err = bf.Exists(context.Background(), "1")
+	if err != nil {
+		t.Error(err)
+	}
+	if exists {
+		t.Error("Key 1 exists")
+	}
+}
+
 func TestCountingBloomFilterAdd(t *testing.T) {
 	client, flushAllAndClose, err := setupRedis7Cluster()
 	if err != nil {
