@@ -39,6 +39,7 @@ type clusterClient struct {
 	rslots        [][]NodeInfo
 	primaryGroups map[string]group // retained only for ReplicaOnly write redirects
 	unresolved    [][2]int64       // advertised slot ranges without a usable primary
+	uncertain     routeUncertainty
 	mu            sync.RWMutex
 	stop          uint32
 	cmd           Builder
@@ -224,6 +225,50 @@ func (s clusterslots) parse(tls bool) (map[string]group, []group) {
 	return parseShards(s.reply.val, s.addr, tls)
 }
 
+type routeUncertainty struct {
+	unknownPrimary [][2]int64
+	slotless       bool
+}
+
+func routeField(v RedisMessage, key string) RedisMessage {
+	fields := v.values()
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i].string() == key {
+			return fields[i+1]
+		}
+	}
+	return RedisMessage{}
+}
+
+func (s clusterslots) routeUncertainty() (u routeUncertainty) {
+	if !s.useShards {
+		return u
+	}
+	for _, shard := range s.reply.val.values() {
+		primaries, online, unknown := 0, 0, false
+		nodes, slots := routeField(shard, "nodes"), routeField(shard, "slots")
+		for _, node := range nodes.values() {
+			role, health, endpoint := routeField(node, "role"), routeField(node, "health"), routeField(node, "endpoint")
+			if role.string() == "master" {
+				primaries++
+				if health.string() == "online" {
+					online++
+					unknown = unknown || endpoint.string() == "?"
+				}
+			}
+		}
+		ranges := slots.values()
+		if len(ranges) == 0 {
+			u.slotless = u.slotless || (primaries > 1 && online > 0) || unknown
+		} else if unknown {
+			for i := 0; i+1 < len(ranges); i += 2 {
+				u.unknownPrimary = append(u.unknownPrimary, [2]int64{ranges[i].intlen, ranges[i+1].intlen})
+			}
+		}
+	}
+	return u
+}
+
 func getClusterSlots(c conn, timeout time.Duration, preferShards bool) clusterslots {
 	var ctx context.Context
 	var cancel context.CancelFunc
@@ -250,6 +295,7 @@ func (c *clusterClient) _refresh() (err error) {
 		return err
 	}
 
+	uncertainty := result.routeUncertainty()
 	groups, replicaGroups := result.parse(c.opt.TLSConfig != nil)
 	conns := make(map[string]connrole, len(groups))
 	for master, g := range groups {
@@ -424,6 +470,7 @@ func (c *clusterClient) _refresh() (err error) {
 	c.wslots = wslots
 	c.rslots = rslots
 	c.unresolved = unresolved
+	c.uncertain = uncertainty
 	c.conns = conns
 	c.mu.Unlock()
 
@@ -689,8 +736,9 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 	if p = c._pick(slot, toReplica); p != nil {
 		return p, nil
 	}
+	waiting := []unknownMoved{{slot: slot, replica: toReplica}}
 	for {
-		if err = c.refresh(ctx); err != nil {
+		if err = c.refreshRoute(ctx); err != nil {
 			return nil, err
 		}
 		if p = c._pick(slot, toReplica); p != nil {
@@ -699,7 +747,7 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 		if err = c.waitForPrimary(ctx, func() bool {
 			p = c._pick(slot, toReplica)
 			return p != nil
-		}, slot); err != nil {
+		}, waiting...); err != nil {
 			return nil, err
 		}
 		if p != nil {
@@ -711,14 +759,59 @@ func (c *clusterClient) pick(ctx context.Context, slot uint16, toReplica bool) (
 // noSlotRetryInterval is the pause between topology refreshes while waiting for a primary.
 const noSlotRetryInterval = 100 * time.Millisecond
 
-// Allow temporary whole-shard omissions (observed beyond three seconds) to heal.
-// Only entirely missing ranges are confirmed; advertised failovers keep waiting.
+// Allow temporary whole-shard omissions and unknown primary endpoints to heal.
+// Ordinary known-endpoint promotion waits still follow the caller's context.
 const missingSlotConfirmTimeout = 5 * time.Second
 
-// waitForPrimary pauses before the next refresh when every slot without a route belongs to a
-// shard that has no usable primary yet. Nothing has been sent at this point.
-func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, slots ...uint16) error {
-	if !c.retry || !c.unresolvedOnly(slots) {
+// refreshRoute paces concurrent calls that are waiting on uncertain topology.
+func (c *clusterClient) refreshRoute(ctx context.Context) error {
+	c.mu.RLock()
+	paced := c.uncertain.slotless || len(c.uncertain.unknownPrimary) != 0
+	c.mu.RUnlock()
+	if paced {
+		return c.sc.DoNowInterval(ctx, c._refresh, noSlotRetryInterval)
+	}
+	return c.refresh(ctx)
+}
+
+// waitForPrimary preserves promotion waits, but bounds unknown endpoints and
+// missing initial routes while a slotless shard advertises uncertain ownership.
+func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, waiting ...unknownMoved) error {
+	wait, failed := false, !c.retry
+	now := time.Now()
+	if c.retry {
+		c.mu.RLock()
+		for i := range waiting {
+			m := &waiting[i]
+			if int(m.slot) >= len(c.wslots) {
+				continue
+			}
+			available := c.wslots[m.slot] != nil
+			if m.replica && c.rslots != nil {
+				available = c.readRoutePresentLocked(m.slot)
+			}
+			if available {
+				m.missingSince = time.Time{}
+				m.noSlot = false
+				continue
+			}
+			bounded := slotInRanges(m.slot, c.uncertain.unknownPrimary)
+			advertised := slotInRanges(m.slot, c.unresolved)
+			bounded = bounded || (!advertised && (c.uncertain.slotless || !m.missingSince.IsZero()))
+			if !bounded && !advertised {
+				failed = true
+				break
+			}
+			m.missingSince, m.noSlot = confirmSlotAbsence(m.missingSince, now, bounded)
+			if m.noSlot {
+				failed = true
+				break
+			}
+			wait = true
+		}
+		c.mu.RUnlock()
+	}
+	if failed || !wait {
 		// A refresh or MOVED may have supplied a route since the failed pick.
 		if repick() {
 			return nil
@@ -747,33 +840,6 @@ func (c *clusterClient) pause(ctx context.Context) error {
 		return ErrClosing
 	}
 	return nil
-}
-
-// unresolvedOnly reports whether every slot without a route belongs to an advertised unresolved shard.
-func (c *clusterClient) unresolvedOnly(slots []uint16) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.unresolved == nil {
-		return false
-	}
-	found := false
-	for _, slot := range slots {
-		if slot == cmds.InitSlot || c.wslots[slot] != nil {
-			continue
-		}
-		advertised := false
-		for _, r := range c.unresolved {
-			if int64(slot) >= r[0] && int64(slot) <= r[1] {
-				advertised = true
-				break
-			}
-		}
-		if !advertised {
-			return false
-		}
-		found = true
-	}
-	return found
 }
 
 func (c *clusterClient) redirectOrNew(addr string, prev conn, slot uint16, mode RedirectMode) conn {
@@ -1088,21 +1154,22 @@ func (c *clusterClient) pickMulti(ctx context.Context, multi []Completed) (*conn
 	if conns != nil {
 		return conns, hasInit, nil
 	}
+	waiting := make([]unknownMoved, len(multi))
+	forcePrimary := slices.ContainsFunc(multi, func(cmd Completed) bool { return cmd.Slot() == cmds.InitSlot })
+	for i, cmd := range multi {
+		waiting[i] = unknownMoved{slot: cmd.Slot(), replica: !forcePrimary && c.toReplica(cmd)}
+	}
 	for {
-		if err := c.refresh(ctx); err != nil {
+		if err := c.refreshRoute(ctx); err != nil {
 			return nil, false, err
 		}
 		if conns, hasInit = c._pickMulti(multi); conns != nil {
 			return conns, hasInit, nil
 		}
-		slots := make([]uint16, len(multi))
-		for i, cmd := range multi {
-			slots[i] = cmd.Slot()
-		}
 		if err := c.waitForPrimary(ctx, func() bool {
 			conns, hasInit = c._pickMulti(multi)
 			return conns != nil
-		}, slots...); err != nil {
+		}, waiting...); err != nil {
 			return nil, false, err
 		}
 		if conns != nil {
@@ -1814,21 +1881,21 @@ func (c *clusterClient) pickMultiCache(ctx context.Context, multi []CacheableTTL
 	if conns != nil {
 		return conns, nil
 	}
+	waiting := make([]unknownMoved, len(multi))
+	for i, cmd := range multi {
+		waiting[i] = unknownMoved{slot: cmd.Cmd.Slot(), replica: c.toReplica(Completed(cmd.Cmd))}
+	}
 	for {
-		if err := c.refresh(ctx); err != nil {
+		if err := c.refreshRoute(ctx); err != nil {
 			return nil, err
 		}
 		if conns = c._pickMultiCache(multi); conns != nil {
 			return conns, nil
 		}
-		slots := make([]uint16, len(multi))
-		for i, cmd := range multi {
-			slots[i] = cmd.Cmd.Slot()
-		}
 		if err := c.waitForPrimary(ctx, func() bool {
 			conns = c._pickMultiCache(multi)
 			return conns != nil
-		}, slots...); err != nil {
+		}, waiting...); err != nil {
 			return nil, err
 		}
 		if conns != nil {
@@ -2362,17 +2429,12 @@ func (c *clusterClient) resolveMoved(moved []unknownMoved) bool {
 		}
 		// Only the chosen route matters. The previous node can remain another
 		// candidate after failover, for example as a replica of the new primary.
-		if c.missingSlotLocked(m.slot) {
-			if m.missingSince.IsZero() {
-				m.missingSince = now
-			}
-			if now.Sub(m.missingSince) >= missingSlotConfirmTimeout {
-				m.noSlot = true
-				continue // Finish this command with ErrNoSlot once its absence window elapses.
-			}
-		} else {
-			m.missingSince = time.Time{}
+		bounded := p == nil && (c.missingSlotLocked(m.slot) || slotInRanges(m.slot, c.uncertain.unknownPrimary))
+		m.missingSince, m.noSlot = confirmSlotAbsence(m.missingSince, now, bounded)
+		if m.noSlot {
+			continue
 		}
+
 		if p == nil || (!c.retry && p == m.prev) {
 			ready = false
 			continue
@@ -2388,19 +2450,37 @@ func (c *clusterClient) missingSlotLocked(slot uint16) bool {
 	if c.wslots[slot] != nil {
 		return false
 	}
+	return !c.readRoutePresentLocked(slot) && !slotInRanges(slot, c.unresolved)
+}
+
+func (c *clusterClient) readRoutePresentLocked(slot uint16) bool {
 	if int(slot) < len(c.rslots) {
 		for _, node := range c.rslots[slot] {
 			if node.conn != nil {
-				return false
+				return true
 			}
 		}
 	}
-	for _, r := range c.unresolved {
+	return false
+}
+
+func slotInRanges(slot uint16, ranges [][2]int64) bool {
+	for _, r := range ranges {
 		if int64(slot) >= r[0] && int64(slot) <= r[1] {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func confirmSlotAbsence(since, now time.Time, bounded bool) (time.Time, bool) {
+	if !bounded {
+		return time.Time{}, false
+	}
+	if since.IsZero() {
+		since = now
+	}
+	return since, now.Sub(since) >= missingSlotConfirmTimeout
 }
 
 func confirmedMissingMoved(moved []unknownMoved) []unknownMoved {

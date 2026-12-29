@@ -12973,7 +12973,7 @@ func TestClusterWaitForPrimaryRepicksPublishedRoute(t *testing.T) {
 				if err := c.waitForPrimary(context.Background(), func() bool {
 					repicked = pick(c)
 					return repicked
-				}, slot, cmds.InitSlot); err != nil || !repicked {
+				}, unknownMoved{slot: slot}, unknownMoved{slot: cmds.InitSlot}); err != nil || !repicked {
 					t.Fatalf("discarded a published route after a stale miss: repicked=%t err=%v", repicked, err)
 				}
 				if n := f.refresh.Load() - before; n != 0 {
@@ -12991,9 +12991,9 @@ func TestClusterWaitForPrimaryKeylessBatchHasNoRoute(t *testing.T) {
 		testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}))
 	c := f.client(t, ClientOption{})
 	for _, multi := range [][]Completed{nil, {c.B().Ping().Build()}} {
-		var slots []uint16
+		var slots []unknownMoved
 		for _, cmd := range multi {
-			slots = append(slots, cmd.Slot())
+			slots = append(slots, unknownMoved{slot: cmd.Slot()})
 		}
 		if err := c.waitForPrimary(context.Background(), func() bool {
 			routes, _ := c._pickMulti(multi)
