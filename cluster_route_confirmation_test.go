@@ -178,3 +178,36 @@ func TestClusterClientKnownUnassignedSlotStillFailsFast(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterClientRetainedUnknownPrimaryRouteDoesNotResetConfirmation(t *testing.T) {
+	old := &mockConn{}
+	c := &clusterClient{opt: &ClientOption{}, retry: true, unresolved: [][2]int64{{0, 16383}}, uncertain: routeUncertainty{unknownPrimary: [][2]int64{{0, 16383}}}}
+	c.wslots[15495] = old
+	moved := []unknownMoved{{slot: 15495, prev: old, missingSince: time.Now().Add(-missingSlotConfirmTimeout - time.Second)}}
+	if !c.resolveMoved(moved) || !moved[0].noSlot || moved[0].target != nil {
+		t.Fatalf("retained route bypassed confirmation: %+v", moved[0])
+	}
+	c.uncertain = routeUncertainty{}
+	c.unresolved = nil
+	if !c.resolveMoved(moved) || moved[0].target != old || moved[0].noSlot {
+		t.Fatal("known same-owner failback did not become usable")
+	}
+	c.uncertain = routeUncertainty{unknownPrimary: [][2]int64{{0, 16383}}}
+	c.rslots = make([][]NodeInfo, 16384)
+	c.rslots[15495] = nodes{{conn: old}}
+	moved[0].replica = true
+	if !c.resolveMoved(moved) || moved[0].target != old || moved[0].noSlot {
+		t.Fatal("known readable replica was blocked by the unknown primary")
+	}
+	c.opt.ReplicaOnly = true
+	c.rslots = nil
+	moved[0].replica = false // ReplicaOnly stores its read routes in wslots.
+	if !c.resolveMoved(moved) || moved[0].target != old || moved[0].noSlot {
+		t.Fatal("retained ReplicaOnly read was blocked")
+	}
+	moved[0].primary = true
+	moved[0].missingSince = time.Now().Add(-missingSlotConfirmTimeout - time.Second)
+	if !c.resolveMoved(moved) || !moved[0].noSlot || moved[0].target != nil {
+		t.Fatal("ReplicaOnly write used a retained replica instead of confirming its unknown primary")
+	}
+}

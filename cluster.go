@@ -2427,8 +2427,13 @@ func (c *clusterClient) resolveMoved(moved []unknownMoved) bool {
 				}
 			}
 		}
-		// Only the chosen route matters. The previous node can remain another
-		// candidate after failover, for example as a replica of the new primary.
+		// A retained write route to the node that just returned MOVED ? is not
+		// evidence that the unknown primary is usable. A known replica may serve
+		// reads, and the original owner becomes eligible once failback is advertised.
+		replicaOnlyRead := c.opt != nil && c.replicaOnly() && !m.primary
+		if !m.replica && !replicaOnlyRead && p == m.prev && slotInRanges(m.slot, c.uncertain.unknownPrimary) {
+			p = nil
+		}
 		bounded := p == nil && (c.missingSlotLocked(m.slot) || slotInRanges(m.slot, c.uncertain.unknownPrimary))
 		m.missingSince, m.noSlot = confirmSlotAbsence(m.missingSince, now, bounded)
 		if m.noSlot {
