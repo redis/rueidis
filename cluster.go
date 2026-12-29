@@ -227,7 +227,12 @@ func (s clusterslots) parse(tls bool) (map[string]group, []group) {
 
 type routeUncertainty struct {
 	unknownPrimary [][2]int64
+	advertised     [][2]int64 // populated only when a slotless ambiguous shard exists
 	slotless       bool
+}
+
+func (u routeUncertainty) bounds(slot uint16) bool {
+	return slotInRanges(slot, u.unknownPrimary) || (u.slotless && !slotInRanges(slot, u.advertised))
 }
 
 func routeField(v RedisMessage, key string) RedisMessage {
@@ -263,6 +268,15 @@ func (s clusterslots) routeUncertainty() (u routeUncertainty) {
 		} else if unknown {
 			for i := 0; i+1 < len(ranges); i += 2 {
 				u.unknownPrimary = append(u.unknownPrimary, [2]int64{ranges[i].intlen, ranges[i+1].intlen})
+			}
+		}
+	}
+	if u.slotless {
+		for _, shard := range s.reply.val.values() {
+			slots := routeField(shard, "slots")
+			ranges := slots.values()
+			for i := 0; i+1 < len(ranges); i += 2 {
+				u.advertised = append(u.advertised, [2]int64{ranges[i].intlen, ranges[i+1].intlen})
 			}
 		}
 	}
@@ -795,9 +809,9 @@ func (c *clusterClient) waitForPrimary(ctx context.Context, repick func() bool, 
 				m.noSlot = false
 				continue
 			}
-			bounded := slotInRanges(m.slot, c.uncertain.unknownPrimary)
+			bounded := c.uncertain.bounds(m.slot)
 			advertised := slotInRanges(m.slot, c.unresolved)
-			bounded = bounded || (!advertised && (c.uncertain.slotless || !m.missingSince.IsZero()))
+			bounded = bounded || (!advertised && !m.missingSince.IsZero())
 			if !bounded && !advertised {
 				failed = true
 				break
@@ -2431,10 +2445,10 @@ func (c *clusterClient) resolveMoved(moved []unknownMoved) bool {
 		// evidence that the unknown primary is usable. A known replica may serve
 		// reads, and the original owner becomes eligible once failback is advertised.
 		replicaOnlyRead := c.opt != nil && c.replicaOnly() && !m.primary
-		if !m.replica && !replicaOnlyRead && p == m.prev && slotInRanges(m.slot, c.uncertain.unknownPrimary) {
+		if !m.replica && !replicaOnlyRead && p == m.prev && c.uncertain.bounds(m.slot) {
 			p = nil
 		}
-		bounded := p == nil && (c.missingSlotLocked(m.slot) || slotInRanges(m.slot, c.uncertain.unknownPrimary))
+		bounded := p == nil && (c.missingSlotLocked(m.slot) || c.uncertain.bounds(m.slot))
 		m.missingSince, m.noSlot = confirmSlotAbsence(m.missingSince, now, bounded)
 		if m.noSlot {
 			continue

@@ -211,3 +211,23 @@ func TestClusterClientRetainedUnknownPrimaryRouteDoesNotResetConfirmation(t *tes
 		t.Fatal("ReplicaOnly write used a retained replica instead of confirming its unknown primary")
 	}
 }
+
+func TestClusterClientRetainedSlotlessAmbiguityDoesNotResetConfirmation(t *testing.T) {
+	old := &mockConn{}
+	c := &clusterClient{opt: &ClientOption{}, retry: true}
+	empty := testShard(nil, testShardNode{endpoint: "127.0.0.1", role: "master", health: "online", port: 7001}, testShardNode{endpoint: "?", role: "master", health: "online", port: 7002})
+	result := clusterslots{useShards: true, reply: NewResult(slicemsg(typeArray, []RedisMessage{empty}), nil)}
+	c.uncertain = result.routeUncertainty()
+	c.wslots[15495] = old
+	moved := []unknownMoved{{slot: 15495, prev: old, missingSince: time.Now().Add(-missingSlotConfirmTimeout - time.Second)}}
+	if !c.resolveMoved(moved) || !moved[0].noSlot || moved[0].target != nil {
+		t.Fatal("retained route bypassed a permanently slotless ambiguous shard")
+	}
+	// A different ambiguous shard must not prevent a known same-owner failback.
+	known := testShard([][2]int64{{8193, 16383}}, testShardNode{endpoint: "127.0.0.1", role: "master", health: "online", port: 7001})
+	result.reply = NewResult(slicemsg(typeArray, []RedisMessage{known, empty}), nil)
+	c.uncertain = result.routeUncertainty()
+	if !c.resolveMoved(moved) || moved[0].target != old || moved[0].noSlot {
+		t.Fatal("unrelated slotless shard blocked a known failback")
+	}
+}
