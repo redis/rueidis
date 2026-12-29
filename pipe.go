@@ -94,6 +94,7 @@ type pipe struct {
 	blcksig         int32
 	state           int32
 	bgState         int32
+	unacquired      bool // synthetic error pipe returned when Acquire is canceled before reserving pool capacity
 	r2ps            bool // identify this pipe is used for resp2 pubsub or not
 	noNoDelay       bool
 	optIn           bool

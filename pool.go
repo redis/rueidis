@@ -65,6 +65,7 @@ retry:
 	if ctx.Err() != nil {
 		deadPipe := deadFn()
 		deadPipe.error.Store(&errs{error: ctx.Err()})
+		deadPipe.unacquired = true
 		v = deadPipe
 		p.cond.L.Unlock()
 		return v
@@ -110,7 +111,9 @@ func (p *pool) Store(v wire) {
 		p.startTimerIfNeeded()
 		v.ResetTimer()
 	} else {
-		p.size--
+		if w, ok := v.(*pipe); !ok || !w.unacquired {
+			p.size--
+		}
 		v.Close()
 	}
 	p.cond.L.Unlock()
