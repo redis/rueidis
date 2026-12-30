@@ -18,10 +18,12 @@ type connFn func(dst string, opt *ClientOption) conn
 type dialFn func(ctx context.Context, dst string, opt *ClientOption) (net.Conn, error)
 type wireFn func(ctx context.Context) wire
 
+// singleconnect is the shared state of one in-flight dial. w and e are written
+// before done is closed and must only be read after it.
 type singleconnect struct {
-	w wire
-	e error
-	g sync.WaitGroup
+	w    wire
+	e    error
+	done chan struct{}
 }
 
 type conn interface {
@@ -155,25 +157,39 @@ func (m *mux) Override(cc conn) {
 	}
 }
 
+// _pipe returns the wire of the slot, dialing it first if needed. Concurrent
+// callers share one dial. It is detached from the context of the caller that
+// started it, so each caller only stops waiting when its own context ends.
 func (m *mux) _pipe(ctx context.Context, i uint16) (w wire, err error) {
 	if w = m.muxwires[i].wire.Load().(wire); w != m.init {
 		return w, nil
 	}
+	if err = ctx.Err(); err != nil {
+		return epipeFn(err), err
+	}
 
 	m.muxwires[i].mu.Lock()
 	sc := m.muxwires[i].sc
-	if m.muxwires[i].sc == nil {
-		m.muxwires[i].sc = &singleconnect{}
-		m.muxwires[i].sc.g.Add(1)
+	if sc == nil {
+		sc = &singleconnect{done: make(chan struct{})}
+		m.muxwires[i].sc = sc
+		go m.connect(context.WithoutCancel(ctx), i, sc)
 	}
 	m.muxwires[i].mu.Unlock()
 
-	if sc != nil {
-		sc.g.Wait()
+	select {
+	case <-sc.done:
 		return sc.w, sc.e
+	case <-ctx.Done():
+		err = ctx.Err()
+		return epipeFn(err), err
 	}
+}
 
-	if w = m.muxwires[i].wire.Load().(wire); w == m.init {
+func (m *mux) connect(ctx context.Context, i uint16, sc *singleconnect) {
+	var err error
+	w := m.muxwires[i].wire.Load().(wire)
+	if w == m.init {
 		if w = m.wireFn(ctx); w != m.dead {
 			m.setCloseHookOnWire(i, w)
 			// Close can replace the slot with m.dead while wireFn is dialing. Store only
@@ -192,15 +208,12 @@ func (m *mux) _pipe(ctx context.Context, i uint16) (w wire, err error) {
 	}
 
 	m.muxwires[i].mu.Lock()
-	sc = m.muxwires[i].sc
 	m.muxwires[i].sc = nil
 	m.muxwires[i].mu.Unlock()
 
 	sc.w = w
 	sc.e = err
-	sc.g.Done()
-
-	return w, err
+	close(sc.done)
 }
 
 func (m *mux) pipe(ctx context.Context, i uint16) wire {

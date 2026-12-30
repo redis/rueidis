@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/rueidis/internal/cmds"
@@ -42,58 +43,60 @@ func setupMuxWithOption(wires []*mockWire, option *ClientOption) (conn *mux, che
 
 func TestNewMuxDailErr(t *testing.T) {
 	defer ShouldNotLeak(SetupLeakDetection())
-	c := 0
-	e := errors.New("any")
-	m := makeMux("", &ClientOption{}, func(ctx context.Context, dst string, opt *ClientOption) (net.Conn, error) {
-		timer := time.NewTimer(time.Millisecond * 10) // delay time
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-timer.C:
-			// noop
+	synctest.Test(t, func(t *testing.T) {
+		var c atomic.Int64
+		e := errors.New("any")
+		m := makeMux("", &ClientOption{}, func(ctx context.Context, dst string, opt *ClientOption) (net.Conn, error) {
+			timer := time.NewTimer(time.Millisecond * 10) // delay time
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+				// noop
+			}
+			c.Add(1)
+			return nil, e
+		})
+		if err := m.Dial(); err != e {
+			t.Fatalf("unexpected return %v", err)
 		}
-		c++
-		return nil, e
+		ctx1, cancel1 := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel1()
+		if _, err := m._pipe(ctx1, 0); err != context.DeadlineExceeded {
+			t.Fatalf("unexpected return %v", err)
+		}
+		if c.Load() != 1 {
+			t.Fatalf("dialFn not called")
+		}
+		if w := m.pipe(context.Background(), 0); w != m.dead { // c = 2
+			t.Fatalf("unexpected wire %v", w)
+		}
+		ctx2, cancel2 := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel2()
+		if w := m.pipe(ctx2, 0); w.Error() != context.DeadlineExceeded {
+			t.Fatalf("unexpected wire %v", w)
+		}
+		if err := m.Dial(); err != e { // c = 3
+			t.Fatalf("unexpected return %v", err)
+		}
+		if w := m.Acquire(context.Background()); w != m.dead {
+			t.Fatalf("unexpected wire %v", w)
+		}
+		ctx3, cancel3 := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel3()
+		if w := m.Acquire(ctx3); w != m.dead {
+			t.Fatalf("unexpected wire %v", w)
+		}
+		ctx4, cancel4 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel4()
+		if w := m.Acquire(ctx4); w != m.dead {
+			t.Fatalf("unexpected wire %v", w)
+		}
+		if c.Load() != 5 {
+			t.Fatalf("dialFn not called %v", c.Load())
+		}
 	})
-	if err := m.Dial(); err != e {
-		t.Fatalf("unexpected return %v", err)
-	}
-	ctx1, cancel1 := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel1()
-	if _, err := m._pipe(ctx1, 0); err != context.DeadlineExceeded {
-		t.Fatalf("unexpected return %v", err)
-	}
-	if c != 1 {
-		t.Fatalf("dialFn not called")
-	}
-	if w := m.pipe(context.Background(), 0); w != m.dead { // c = 2
-		t.Fatalf("unexpected wire %v", w)
-	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel2()
-	if w := m.pipe(ctx2, 0); w != m.dead {
-		t.Fatalf("unexpected wire %v", w)
-	}
-	if err := m.Dial(); err != e { // c = 3
-		t.Fatalf("unexpected return %v", err)
-	}
-	if w := m.Acquire(context.Background()); w != m.dead {
-		t.Fatalf("unexpected wire %v", w)
-	}
-	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel3()
-	if w := m.Acquire(ctx3); w != m.dead {
-		t.Fatalf("unexpected wire %v", w)
-	}
-	ctx4, cancel4 := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel4()
-	if w := m.Acquire(ctx4); w != m.dead {
-		t.Fatalf("unexpected wire %v", w)
-	}
-	if c != 5 {
-		t.Fatalf("dialFn not called %v", c)
-	}
 }
 
 func TestMuxClosedStaysClosed(t *testing.T) {
@@ -235,6 +238,118 @@ func TestMuxDialSuppress(t *testing.T) {
 	if atomic.LoadInt64(&wires) != 1 {
 		t.Fatalf("wireFn is not suppressed")
 	}
+}
+
+func TestMuxSharedDialContext(t *testing.T) {
+	defer ShouldNotLeak(SetupLeakDetection())
+	type key struct{}
+	// setup starts a dial from a first caller and lets a second caller wait for it.
+	setup := func(t *testing.T, first context.Context, result *mockWire) (m *mux, dials *atomic.Int64, release chan struct{}, errs [2]chan error) {
+		dials = &atomic.Int64{}
+		release = make(chan struct{})
+		m = newMux("", &ClientOption{}, (*mockWire)(nil), (*mockWire)(nil), func(ctx context.Context) wire {
+			dials.Add(1)
+			if ctx.Value(key{}) != "first" {
+				t.Errorf("the dial lost the context values")
+			}
+			select {
+			case <-release:
+				return result
+			case <-ctx.Done():
+				t.Errorf("the dial was stopped by its caller: %v", ctx.Err())
+				return &mockWire{}
+			}
+		}, nil)
+		for i, ctx := range []context.Context{first, context.Background()} {
+			errs[i] = make(chan error, 1)
+			go func() {
+				_, err := m._pipe(ctx, 0)
+				errs[i] <- err
+			}()
+			synctest.Wait()
+		}
+		return m, dials, release, errs
+	}
+
+	t.Run("canceled caller", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "first"))
+			w := &mockWire{}
+			m, dials, release, errs := setup(t, ctx, w)
+			cancel()
+			if err := <-errs[0]; err != context.Canceled {
+				t.Fatalf("unexpected err %v", err)
+			}
+			close(release)
+			if err := <-errs[1]; err != nil {
+				t.Fatalf("unexpected err %v", err)
+			}
+			if got := m.pipe(context.Background(), 0); got != w || dials.Load() != 1 {
+				t.Fatalf("the shared wire is not kept: %v, %d dials", got, dials.Load())
+			}
+		})
+	})
+
+	t.Run("expired caller", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), key{}, "first"), time.Second)
+			defer cancel()
+			_, _, release, errs := setup(t, ctx, &mockWire{})
+			start := time.Now()
+			if err := <-errs[0]; err != context.DeadlineExceeded || time.Since(start) != time.Second {
+				t.Fatalf("unexpected err %v after %v", err, time.Since(start))
+			}
+			close(release)
+			if err := <-errs[1]; err != nil {
+				t.Fatalf("unexpected err %v", err)
+			}
+		})
+	})
+
+	t.Run("expired waiter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, _, release, errs := setup(t, context.WithValue(context.Background(), key{}, "first"), &mockWire{})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			start := time.Now()
+			if w, err := m._pipe(ctx, 0); err != context.DeadlineExceeded || w.Error() != err || time.Since(start) != time.Second {
+				t.Fatalf("unexpected err %v after %v", err, time.Since(start))
+			}
+			close(release)
+			for _, ch := range errs {
+				if err := <-ch; err != nil {
+					t.Fatalf("unexpected err %v", err)
+				}
+			}
+		})
+	})
+
+	t.Run("canceled before the dial", func(t *testing.T) {
+		m := newMux("", &ClientOption{}, (*mockWire)(nil), (*mockWire)(nil), func(context.Context) wire {
+			t.Errorf("unexpected dial")
+			return &mockWire{}
+		}, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := m._pipe(ctx, 0); err != context.Canceled {
+			t.Fatalf("unexpected err %v", err)
+		}
+	})
+
+	t.Run("dial without the caller's deadline", func(t *testing.T) {
+		e := errors.New("any")
+		m := makeMux("", &ClientOption{}, func(ctx context.Context, _ string, _ *ClientOption) (net.Conn, error) {
+			if _, ok := ctx.Deadline(); ok {
+				t.Errorf("unexpected deadline")
+			}
+			return nil, e
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if _, err := m._pipe(ctx, 0); err != e {
+			t.Fatalf("unexpected err %v", err)
+		}
+	})
 }
 
 //gocyclo:ignore
