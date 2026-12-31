@@ -829,6 +829,34 @@ func TestRedisResult(t *testing.T) {
 		}
 	})
 
+	t.Run("AsFtSearch RESP2 WITHSCORES with numeric keys", func(t *testing.T) {
+		for _, first := range []struct {
+			fields RedisMessage
+			want   map[string]string
+		}{
+			{slicemsg('*', []RedisMessage{strmsg('$', "name"), strmsg('$', "first")}), map[string]string{"name": "first"}},
+			{RedisMessage{typ: '_'}, nil}, // The document expired during the search.
+		} {
+			result := RedisResult{val: slicemsg('*', []RedisMessage{
+				{typ: ':', intlen: 3},
+				strmsg('$', "101"),
+				strmsg('$', "1.5"),
+				first.fields,
+				strmsg('$', "202"),
+				strmsg('$', "0.5"),
+				slicemsg('*', []RedisMessage{strmsg('$', "name"), strmsg('$', "second")}),
+			})}
+			total, docs, err := result.AsFtSearch()
+			want := []FtSearchDoc{
+				{Key: "101", Score: 1.5, Doc: first.want},
+				{Key: "202", Score: 0.5, Doc: map[string]string{"name": "second"}},
+			}
+			if err != nil || total != 3 || !reflect.DeepEqual(docs, want) {
+				t.Fatalf("AsFtSearch() = %d, %#v, %v; want 3, %#v, nil", total, docs, err, want)
+			}
+		}
+	})
+
 	t.Run("AsFtSearch RESP3", func(t *testing.T) {
 		if n, ret, _ := (RedisResult{val: slicemsg('%', []RedisMessage{
 			strmsg('+', "total_results"),
