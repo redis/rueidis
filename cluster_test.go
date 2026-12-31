@@ -12244,7 +12244,7 @@ func TestClusterDoMultiTransactionStaysCoherent(t *testing.T) {
 	nr.commands = append(nr.commands, multiCmd, setCmd, execCmd, hgetCmd)
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained/removed after rebucket, got %+v", retries.m[oldConn])
@@ -12325,7 +12325,7 @@ func TestClusterRebucketRetriesSpanStaysWhenSlotUnchanged(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build(), client.B().Exec().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	kept := retries.m[oldConn]
 	if kept == nil || len(kept.commands) != 3 {
@@ -12359,7 +12359,7 @@ func TestClusterRebucketRetriesSpanStaysWhenSlotUnmapped(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build(), client.B().Exec().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	kept := retries.m[oldConn]
 	if kept == nil || len(kept.commands) != 3 {
@@ -12394,7 +12394,7 @@ func TestClusterRebucketRetriesPartialSpanWithoutExec(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Multi().Build(), client.B().Set().Key("{t}k").Value("v").Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained, got %+v", retries.m[oldConn])
@@ -12426,7 +12426,7 @@ func TestClusterRebucketRetriesAskOnlyBucket(t *testing.T) {
 	nr.cAskings = append(nr.cAskings, client.B().Get().Key("{t}k").Build())
 	retries.m[askConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	kept := retries.m[askConn]
 	if kept == nil || len(kept.cAskings) != 1 {
@@ -12450,7 +12450,7 @@ func TestClusterRebucketRetriesCacheAskOnlyBucket(t *testing.T) {
 	nr.cAskings = append(nr.cAskings, CT(client.B().Get().Key("{t}k").Cache(), time.Second))
 	retries.m[askConn] = nr
 
-	client.rebucketRetriesCache(retries)
+	client.rebucketRetriesCache(retries, repickRetryRoutes)
 
 	kept := retries.m[askConn]
 	if kept == nil || len(kept.cAskings) != 1 {
@@ -12484,7 +12484,7 @@ func TestClusterRebucketRetriesKeylessConsolidates(t *testing.T) {
 	nr.commands = append(nr.commands, client.B().Ping().Build(), client.B().Ping().Build(), client.B().Ping().Build())
 	retries.m[oldConn] = nr
 
-	client.rebucketRetries(retries)
+	client.rebucketRetries(retries, false, repickRetryRoutes)
 
 	if _, still := retries.m[oldConn]; still {
 		t.Fatalf("oldConn bucket must be drained, got %+v", retries.m[oldConn])
@@ -12973,7 +12973,7 @@ func TestClusterWaitForPrimaryRepicksPublishedRoute(t *testing.T) {
 				if err := c.waitForPrimary(context.Background(), func() bool {
 					repicked = pick(c)
 					return repicked
-				}, slot, cmds.InitSlot); err != nil || !repicked {
+				}, unknownMoved{slot: slot}, unknownMoved{slot: cmds.InitSlot}); err != nil || !repicked {
 					t.Fatalf("discarded a published route after a stale miss: repicked=%t err=%v", repicked, err)
 				}
 				if n := f.refresh.Load() - before; n != 0 {
@@ -12991,9 +12991,9 @@ func TestClusterWaitForPrimaryKeylessBatchHasNoRoute(t *testing.T) {
 		testShardNode{endpoint: "127.0.0.2", role: "replica", health: "online", port: 7002}))
 	c := f.client(t, ClientOption{})
 	for _, multi := range [][]Completed{nil, {c.B().Ping().Build()}} {
-		var slots []uint16
+		var slots []unknownMoved
 		for _, cmd := range multi {
-			slots = append(slots, cmd.Slot())
+			slots = append(slots, unknownMoved{slot: cmd.Slot()})
 		}
 		if err := c.waitForPrimary(context.Background(), func() bool {
 			routes, _ := c._pickMulti(multi)
