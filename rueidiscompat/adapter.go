@@ -5364,28 +5364,23 @@ func (c *Compat) JSONArrPop(ctx context.Context, key, path string, index int) *S
 	return newStringSliceCmd(c.client.Do(ctx, cmd))
 }
 
+// JSONArrTrim keeps the whole array and returns its length, the same as go-redis.
+// Use JSONArrTrimWithArgs to trim to a range.
 func (c *Compat) JSONArrTrim(ctx context.Context, key, path string) *IntSliceCmd {
-	// both default value of start and stop are 0
-	// Ref: https://redis.io/commands/json.arrtrim/
-	cmd := c.client.B().JsonArrtrim().Key(key).Path(path).Start(0).Stop(0).Build()
-	return newIntSliceCmd(c.client.Do(ctx, cmd))
+	return c.JSONArrTrimWithArgs(ctx, key, path, nil)
 }
 
+// JSONArrTrimWithArgs keeps only the given inclusive range of the array.
+// Start defaults to 0 and Stop to -1, the last element.
 func (c *Compat) JSONArrTrimWithArgs(ctx context.Context, key, path string, options *JSONArrTrimArgs) *IntSliceCmd {
-	_cmd := c.client.B().JsonArrtrim().Key(key).Path(path)
+	start, stop := int64(0), int64(-1)
 	if options != nil {
-		if options.Start != 0 {
-			_cmd.Start(int64(options.Start))
-		} else {
-			_cmd.Start(0)
-		}
+		start = int64(options.Start)
 		if options.Stop != nil {
-			(cmds.JsonArrtrimStart)(_cmd).Stop(int64(*options.Stop))
-		} else {
-			(cmds.JsonArrtrimStart)(_cmd).Stop(0)
+			stop = int64(*options.Stop)
 		}
 	}
-	cmd := (cmds.JsonArrtrimStop)(_cmd).Build()
+	cmd := c.client.B().JsonArrtrim().Key(key).Path(path).Start(start).Stop(stop).Build()
 	return newIntSliceCmd(c.client.Do(ctx, cmd))
 }
 

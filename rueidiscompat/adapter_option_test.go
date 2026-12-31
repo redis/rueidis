@@ -345,3 +345,41 @@ func TestTSMultiCommandsEmptySelectedLabels(t *testing.T) {
 	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MREVRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
 	adapter.TSMRevRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRevRangeOptions{SelectedLabels: []interface{}{}})
 }
+
+func TestJSONArrTrimDefaultRange(t *testing.T) {
+	stop := 3
+	for _, tc := range []struct {
+		name string
+		call func(Cmdable) *IntSliceCmd
+		want []string
+	}{
+		{"no args", func(c Cmdable) *IntSliceCmd {
+			return c.JSONArrTrim(context.Background(), "key", "$")
+		}, []string{"JSON.ARRTRIM", "key", "$", "0", "-1"}},
+		{"nil options", func(c Cmdable) *IntSliceCmd {
+			return c.JSONArrTrimWithArgs(context.Background(), "key", "$", nil)
+		}, []string{"JSON.ARRTRIM", "key", "$", "0", "-1"}},
+		{"start only", func(c Cmdable) *IntSliceCmd {
+			return c.JSONArrTrimWithArgs(context.Background(), "key", "$", &JSONArrTrimArgs{Start: 1})
+		}, []string{"JSON.ARRTRIM", "key", "$", "1", "-1"}},
+		{"start and stop", func(c Cmdable) *IntSliceCmd {
+			return c.JSONArrTrimWithArgs(context.Background(), "key", "$", &JSONArrTrimArgs{Start: 1, Stop: &stop})
+		}, []string{"JSON.ARRTRIM", "key", "$", "1", "3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := mock.NewClient(gomock.NewController(t))
+			var got []string
+			client.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+				got = cmd.Commands()
+				return mock.Result(mock.RedisArray(mock.RedisInt64(5)))
+			})
+
+			if err := tc.call(NewAdapter(client)).Err(); err != nil {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("sent %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
