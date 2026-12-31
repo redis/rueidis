@@ -1468,19 +1468,21 @@ func (m *RedisMessage) AsFtSearch() (total int64, docs []FtSearchDoc, err error)
 		wattrs := false
 		offset := 1
 		if len(m.values()) > 2 {
-			if m.values()[2].string() == "" {
-				wattrs = true
-				offset++
-			} else {
+			// In RESP2 the position of the fields distinguishes a score from a
+			// numeric document key. Only NOCONTENT replies lack this information.
+			switch {
+			case m.values()[2].IsArray() || m.values()[2].IsNil():
+				wattrs, offset = true, 2
+			case len(m.values()) > 3 && (m.values()[3].IsArray() || m.values()[3].IsNil()):
+				wscore, wattrs, offset = true, true, 3
+			default:
 				_, err1 := strconv.ParseFloat(m.values()[1].string(), 64)
 				_, err2 := strconv.ParseFloat(m.values()[2].string(), 64)
 				wscore = err1 != nil && err2 == nil
-				offset++
+				if wscore {
+					offset = 2
+				}
 			}
-		}
-		if len(m.values()) > 3 && m.values()[3].string() == "" {
-			wattrs = true
-			offset++
 		}
 		docs = make([]FtSearchDoc, 0, (len(m.values())-1)/offset)
 		for i := 1; i < len(m.values()); i++ {
