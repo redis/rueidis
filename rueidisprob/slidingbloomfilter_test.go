@@ -311,6 +311,180 @@ func TestSlidingBloomFilterRotation(t *testing.T) {
 			t.Error("Key should not exist after second rotation")
 		}
 	})
+
+	t.Run("exists after idle longer than window", func(t *testing.T) {
+		client, flushAllAndClose, err := setupRedis7Cluster()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := flushAllAndClose(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		windowDuration := time.Second
+		bf, err := NewSlidingBloomFilter(client, "test", 100, 0.05, windowDuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := bf.Add(context.Background(), "1"); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(1200 * time.Millisecond)
+
+		exists, err := bf.Exists(context.Background(), "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("Key should not exist after idling longer than window")
+		}
+
+		count, err := bf.Count(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Errorf("Count should be 0 after idling longer than window, got %d", count)
+		}
+	})
+
+	t.Run("add after idle longer than window", func(t *testing.T) {
+		client, flushAllAndClose, err := setupRedis7Cluster()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := flushAllAndClose(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		windowDuration := time.Second
+		bf, err := NewSlidingBloomFilter(client, "test", 100, 0.05, windowDuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := bf.Add(context.Background(), "1"); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(1200 * time.Millisecond)
+
+		if err := bf.Add(context.Background(), "2"); err != nil {
+			t.Fatal(err)
+		}
+
+		exists, err := bf.Exists(context.Background(), "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("Key 1 should not exist after idling longer than window")
+		}
+
+		exists, err = bf.Exists(context.Background(), "2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !exists {
+			t.Error("Key 2 should exist after being added")
+		}
+
+		count, err := bf.Count(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("Count should be 1 after idling longer than window and adding one key, got %d", count)
+		}
+	})
+
+	t.Run("read-only exists after idle longer than window", func(t *testing.T) {
+		client, flushAllAndClose, err := setupRedis7Cluster()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := flushAllAndClose(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		windowDuration := time.Second
+		bf, err := NewSlidingBloomFilter(client, "test", 100, 0.05, windowDuration, WithReadOnlyExists(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := bf.Add(context.Background(), "1"); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(1200 * time.Millisecond)
+
+		exists, err := bf.Exists(context.Background(), "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("Key should not exist after idling longer than window")
+		}
+
+		count, err := bf.Count(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Errorf("Count should be 0 after idling longer than window, got %d", count)
+		}
+	})
+
+	t.Run("exists with stale last rotation timestamp", func(t *testing.T) {
+		client, flushAllAndClose, err := setupRedis7Cluster()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := flushAllAndClose(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		bf, err := NewSlidingBloomFilter(client, "test", 100, 0.05, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := bf.Add(context.Background(), "1"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a last-rotation key that has not expired yet even though a full window elapsed.
+		if err := client.Do(context.Background(), client.B().Set().Key("{test}:lr").Value("0").Px(time.Minute).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+
+		exists, err := bf.Exists(context.Background(), "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("Key should not exist when last rotation is older than the window")
+		}
+
+		count, err := bf.Count(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Errorf("Count should be 0 when last rotation is older than the window, got %d", count)
+		}
+	})
 }
 
 func TestSlidingBloomFilterDelete(t *testing.T) {
