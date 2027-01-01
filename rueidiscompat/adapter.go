@@ -5649,9 +5649,10 @@ func (c *Compat) FTAggregateWithArgs(ctx context.Context, index string, query st
 		// [ GROUPBY nargs property [property ...] [ REDUCE function nargs arg [arg ...] [AS name] [ REDUCE function nargs arg [arg ...] [AS name] ...]] ...]]
 		if options.GroupBy != nil {
 			for _, groupBy := range options.GroupBy {
+				fields := argsToSlice(groupBy.Fields)
 				_cmd = cmds.Incomplete(cmds.FtAggregateQuery(_cmd).
-					Groupby(int64(len(options.GroupBy))).
-					Property(argsToSlice(groupBy.Fields)...))
+					Groupby(int64(len(fields))).
+					Property(fields...))
 				for _, reduce := range groupBy.Reduce {
 					_cmd = cmds.Incomplete(cmds.FtAggregateOpGroupbyProperty(_cmd).
 						Reduce(reduce.Reducer.String()).

@@ -16638,3 +16638,21 @@ func TestTSCreateWithArgsEncoding(t *testing.T) {
 		})
 	}
 }
+
+func TestFTAggregateGroupByFieldCounts(t *testing.T) {
+	client := mock.NewClient(gomock.NewController(t))
+	client.EXPECT().Do(gomock.Any(), mock.Match(
+		"FT.AGGREGATE", "idx", "*", "LOAD", "*",
+		"GROUPBY", "2", "@a", "@b", "REDUCE", "COUNT", "0", "AS", "n",
+		"GROUPBY", "1", "@n", "LIMIT", "0", "10",
+	)).Return(mock.Result(mock.RedisArray()))
+
+	NewAdapter(client).FTAggregateWithArgs(context.Background(), "idx", "*", &FTAggregateOptions{
+		LoadAll: true,
+		GroupBy: []FTAggregateGroupBy{
+			{Fields: []interface{}{[]string{"@a", "@b"}}, Reduce: []FTAggregateReducer{{Reducer: SearchCount, As: "n"}}},
+			{Fields: []interface{}{"@n"}},
+		},
+		Limit: 10,
+	})
+}
