@@ -915,3 +915,55 @@ func TestNewHashRepositoryVerlessNoEmptyField(t *testing.T) {
 		t.Fatalf("unexpected fields: %#v", fields)
 	}
 }
+
+type namedKey string
+
+type namedVector32 []float32
+
+type namedVector64 []float64
+
+type NamedVectorStruct struct {
+	Key   string `redis:",key"`
+	Vec32 namedVector32
+	Vec64 namedVector64
+}
+
+type NamedKeyStruct struct {
+	Key namedKey `redis:",key"`
+}
+
+func TestNewHashRepositoryNamedVector(t *testing.T) {
+	ctx := context.Background()
+
+	client := setup(t)
+	client.Do(ctx, client.B().Flushall().Build())
+	defer client.Close()
+
+	repo := NewHashRepository("hashnamedvector", NamedVectorStruct{}, client)
+
+	e := repo.NewEntity()
+	e.Vec32, e.Vec64 = namedVector32{1, 2}, namedVector64{3, 4}
+	if err := repo.Save(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.Fetch(ctx, e.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(e, got) {
+		t.Fatalf("got %+v, want %+v", got, e)
+	}
+}
+
+func TestNewEntityNamedKey(t *testing.T) {
+	client := setup(t)
+	defer client.Close()
+
+	if e := NewHashRepository("hashnamedkey", NamedKeyStruct{}, client).NewEntity(); e.Key == "" {
+		t.Fatal("key is not set")
+	}
+	if e := NewJSONRepository("jsonnamedkey", NamedKeyStruct{}, client).NewEntity(); e.Key == "" {
+		t.Fatal("key is not set")
+	}
+}
