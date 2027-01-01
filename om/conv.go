@@ -190,8 +190,11 @@ var converters = struct {
 		},
 		reflect.Float32: {
 			ValueToString: func(value reflect.Value) (string, bool) {
-				vs, ok := value.Interface().([]float32)
-				return rueidis.VectorString32(vs), ok
+				t := reflect.TypeOf([]float32(nil))
+				if !value.CanConvert(t) { // a slice of a named float type
+					return "", false
+				}
+				return rueidis.VectorString32(value.Convert(t).Interface().([]float32)), true
 			},
 			StringToValue: func(value string) (reflect.Value, error) {
 				return reflect.ValueOf(rueidis.ToVector32(value)), nil
@@ -199,8 +202,11 @@ var converters = struct {
 		},
 		reflect.Float64: {
 			ValueToString: func(value reflect.Value) (string, bool) {
-				vs, ok := value.Interface().([]float64)
-				return rueidis.VectorString64(vs), ok
+				t := reflect.TypeOf([]float64(nil))
+				if !value.CanConvert(t) { // a slice of a named float type
+					return "", false
+				}
+				return rueidis.VectorString64(value.Convert(t).Interface().([]float64)), true
 			},
 			StringToValue: func(value string) (reflect.Value, error) {
 				return reflect.ValueOf(rueidis.ToVector64(value)), nil
