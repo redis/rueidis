@@ -5650,7 +5650,7 @@ func (c *Compat) FTAggregateWithArgs(ctx context.Context, index string, query st
 		if options.GroupBy != nil {
 			for _, groupBy := range options.GroupBy {
 				_cmd = cmds.Incomplete(cmds.FtAggregateQuery(_cmd).
-					Groupby(int64(len(options.GroupBy))).
+					Groupby(int64(len(groupBy.Fields))).
 					Property(argsToSlice(groupBy.Fields)...))
 				for _, reduce := range groupBy.Reduce {
 					_cmd = cmds.Incomplete(cmds.FtAggregateOpGroupbyProperty(_cmd).
