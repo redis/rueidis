@@ -37,6 +37,9 @@ func (c *AggregateCursor) Read(ctx context.Context) (partial []map[string]string
 	if c.id == 0 {
 		return nil, EndOfCursor
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.id, _, partial, err = c.client.Do(ctx, c.client.B().FtCursorRead().Index(c.idx).CursorId(c.id).Build()).AsFtAggregateCursor()
 	return
 }
