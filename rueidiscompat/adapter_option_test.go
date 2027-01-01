@@ -345,3 +345,31 @@ func TestTSMultiCommandsEmptySelectedLabels(t *testing.T) {
 	client.EXPECT().Do(gomock.Any(), mock.Match("TS.MREVRANGE", "0", "1", "FILTER", "a=b")).Return(mock.Result(mock.RedisArray()))
 	adapter.TSMRevRangeWithArgs(ctx, 0, 1, []string{"a=b"}, &TSMRevRangeOptions{SelectedLabels: []interface{}{}})
 }
+
+func TestFTCreateStopWordsArguments(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		words []any
+		want  []string
+	}{
+		{"nil", nil, []string{"FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:", "NOOFFSETS", "SKIPINITIALSCAN", "SCHEMA", "text", "TEXT"}},
+		{"empty", []any{}, []string{"FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:", "NOOFFSETS", "STOPWORDS", "0", "SKIPINITIALSCAN", "SCHEMA", "text", "TEXT"}},
+		{"nonempty", []any{"foo", "bar"}, []string{"FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:", "NOOFFSETS", "STOPWORDS", "2", "foo", "bar", "SKIPINITIALSCAN", "SCHEMA", "text", "TEXT"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := mock.NewClient(gomock.NewController(t))
+			client.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+				got := cmd.Commands()
+				t.Logf("arguments: %q", got)
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Errorf("got %q, want %q", got, tt.want)
+				}
+				return mock.Result(mock.RedisString("OK"))
+			})
+			err := NewAdapter(client).FTCreate(context.Background(), "idx", &FTCreateOptions{OnHash: true, Prefix: []any{"doc:"}, NoOffsets: true, StopWords: tt.words, SkipInitialScan: true}, &FieldSchema{FieldName: "text", FieldType: SearchFieldTypeText}).Err()
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

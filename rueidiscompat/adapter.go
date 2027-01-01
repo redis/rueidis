@@ -5874,7 +5874,7 @@ func (c *Compat) FTCreate(ctx context.Context, index string, options *FTCreateOp
 			_cmd = cmds.Incomplete(cmds.FtCreateIndex(_cmd).Nofreqs())
 		}
 		// [STOPWORDS count [stopword ...]]
-		if len(options.StopWords) > 0 {
+		if options.StopWords != nil {
 			_cmd = cmds.Incomplete(cmds.FtCreateIndex(_cmd).Stopwords(int64(len(options.StopWords))).Stopword(argsToSlice(options.StopWords)...))
 		}
 		// [SKIPINITIALSCAN]
