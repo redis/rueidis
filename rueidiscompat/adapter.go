@@ -6301,7 +6301,7 @@ func (c *Compat) FTSearchWithArgs(ctx context.Context, index string, query strin
 			}
 			if sortBy.Asc {
 				_cmd = cmds.Incomplete(cmds.FtSearchSortbySortby(_cmd).Asc())
-			} else {
+			} else if sortBy.Desc {
 				_cmd = cmds.Incomplete(cmds.FtSearchSortbySortby(_cmd).Desc())
 			}
 			if options.SortByWithCount {
