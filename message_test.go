@@ -2,6 +2,7 @@ package rueidis
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -81,14 +82,29 @@ func TestRedisErrorIsMoved(t *testing.T) {
 	for _, c := range []struct {
 		err  string
 		addr string
+		ok   bool
 	}{
-		{err: "MOVED 1 127.0.0.1:1", addr: "127.0.0.1:1"},
-		{err: "MOVED 1 [::1]:1", addr: "[::1]:1"},
-		{err: "MOVED 1 ::1:1", addr: "[::1]:1"},
+		{err: "MOVED 1 127.0.0.1:1", addr: "127.0.0.1:1", ok: true},
+		{err: "MOVED 1 [::1]:1", addr: "[::1]:1", ok: true},
+		{err: "MOVED 1 ::1:1", addr: "[::1]:1", ok: true},
+		{err: "MOVED 0 :1", addr: ":1", ok: true},
+		{err: "MOVED 0 127.0.0.1", addr: "127.0.0.1", ok: true},
+		{err: "MOVED 5061 ?:6379", addr: "?:6379", ok: true},
+		{err: "MOVED", ok: false},
+		{err: "MOVED ", ok: false},
+		{err: "MOVED 1", ok: false},
+		{err: "MOVED 1 ", ok: false},
+		{err: "MOVED  127.0.0.1:1", ok: false},
+		{err: "MOVED_KEY", ok: false},
+		{err: "MOVED_KEY 1 127.0.0.1:1", ok: false},
+		{err: "MOVED to another server", ok: false},
+		{err: "MOVED -1 127.0.0.1:1", ok: false},
+		{err: "MOVED 1 127.0.0.1:1 extra", ok: false},
+		{err: "ERR something", ok: false},
 	} {
 		e := RedisError(strmsg('-', c.err))
-		if addr, ok := e.IsMoved(); !ok || addr != c.addr {
-			t.Fail()
+		if addr, ok := e.IsMoved(); ok != c.ok || addr != c.addr {
+			t.Fatalf("IsMoved(%q) = (%q, %v), want (%q, %v)", c.err, addr, ok, c.addr, c.ok)
 		}
 	}
 }
@@ -97,14 +113,28 @@ func TestRedisErrorIsAsk(t *testing.T) {
 	for _, c := range []struct {
 		err  string
 		addr string
+		ok   bool
 	}{
-		{err: "ASK 1 127.0.0.1:1", addr: "127.0.0.1:1"},
-		{err: "ASK 1 [::1]:1", addr: "[::1]:1"},
-		{err: "ASK 1 ::1:1", addr: "[::1]:1"},
+		{err: "ASK 1 127.0.0.1:1", addr: "127.0.0.1:1", ok: true},
+		{err: "ASK 1 [::1]:1", addr: "[::1]:1", ok: true},
+		{err: "ASK 1 ::1:1", addr: "[::1]:1", ok: true},
+		{err: "ASK 0 :1", addr: ":1", ok: true},
+		{err: "ASK", ok: false},
+		{err: "ASK ", ok: false},
+		{err: "ASK 1", ok: false},
+		{err: "ASK 1 ", ok: false},
+		{err: "ASK  127.0.0.1:1", ok: false},
+		{err: "ASKING", ok: false},
+		{err: "ASK_LATER", ok: false},
+		{err: "ASKING 1 127.0.0.1:1", ok: false},
+		{err: "ASK admin for permission", ok: false},
+		{err: "ASK -1 127.0.0.1:1", ok: false},
+		{err: "ASK 1 127.0.0.1:1 extra", ok: false},
+		{err: "ERR something", ok: false},
 	} {
 		e := RedisError(strmsg('-', c.err))
-		if addr, ok := e.IsAsk(); !ok || addr != c.addr {
-			t.Fail()
+		if addr, ok := e.IsAsk(); ok != c.ok || addr != c.addr {
+			t.Fatalf("IsAsk(%q) = (%q, %v), want (%q, %v)", c.err, addr, ok, c.addr, c.ok)
 		}
 	}
 }
@@ -113,16 +143,48 @@ func TestRedisErrorIsRedirect(t *testing.T) {
 	for _, c := range []struct {
 		err  string
 		addr string
+		ok   bool
 	}{
-		{err: "REDIRECT 127.0.0.1:6380", addr: "127.0.0.1:6380"},
-		{err: "REDIRECT [::1]:6380", addr: "[::1]:6380"},
-		{err: "REDIRECT ::1:6380", addr: "[::1]:6380"},
+		{err: "REDIRECT 127.0.0.1:6380", addr: "127.0.0.1:6380", ok: true},
+		{err: "REDIRECT [::1]:6380", addr: "[::1]:6380", ok: true},
+		{err: "REDIRECT ::1:6380", addr: "[::1]:6380", ok: true},
+		{err: "REDIRECT", ok: false},
+		{err: "REDIRECT ", ok: false},
+		{err: "REDIRECT  127.0.0.1:6380", ok: false},
+		{err: "REDIRECTING", ok: false},
+		{err: "REDIRECT_REQUIRED", ok: false},
+		{err: "REDIRECTED 127.0.0.1:6380", ok: false},
+		{err: "REDIRECT to new endpoint", ok: false},
+		{err: "REDIRECT 127.0.0.1:6380 extra", ok: false},
+		{err: "ERR something", ok: false},
 	} {
 		e := RedisError(strmsg('-', c.err))
-		if addr, ok := e.IsRedirect(); !ok || addr != c.addr {
-			t.Fail()
+		if addr, ok := e.IsRedirect(); ok != c.ok || addr != c.addr {
+			t.Fatalf("IsRedirect(%q) = (%q, %v), want (%q, %v)", c.err, addr, ok, c.addr, c.ok)
 		}
 	}
+}
+
+func TestClusterAndStandaloneMalformedRedirectErrors(t *testing.T) {
+	t.Run("cluster shouldRefreshRetry ignores malformed MOVED/ASK", func(t *testing.T) {
+		c := &clusterClient{}
+		for _, msg := range []string{"MOVED", "MOVED 1", "MOVED_KEY", "MOVED to new server", "ASK", "ASK 1", "ASK_LATER", "ASKING for token"} {
+			e := RedisError(strmsg('-', msg))
+			if addr, mode := c.shouldRefreshRetry(&e, context.Background()); mode != RedirectNone || addr != "" {
+				t.Fatalf("shouldRefreshRetry(%q) = (%q, %v), want (\"\", RedirectNone)", msg, addr, mode)
+			}
+		}
+	})
+
+	t.Run("standalone handleRedirect ignores malformed REDIRECT", func(t *testing.T) {
+		s := &standalone{}
+		for _, msg := range []string{"REDIRECT", "REDIRECT ", "REDIRECTING", "REDIRECT_REQUIRED", "REDIRECT to login"} {
+			e := RedisError(strmsg('-', msg))
+			if err, ok := s.handleRedirect(context.Background(), &e); ok || err != nil {
+				t.Fatalf("handleRedirect(%q) = (%v, %v), want (nil, false)", msg, err, ok)
+			}
+		}
+	})
 }
 
 func TestIsRedisRedirect(t *testing.T) {

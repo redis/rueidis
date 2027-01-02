@@ -82,26 +82,41 @@ func (r *RedisError) IsNil() bool {
 
 // IsMoved checks if it is a redis MOVED message and returns the moved address.
 func (r *RedisError) IsMoved() (addr string, ok bool) {
-	if ok = strings.HasPrefix(r.string(), "MOVED"); ok {
-		addr = fixIPv6HostPort(strings.Split(r.string(), " ")[2])
-	}
-	return
+	return parseSlotRedirect(r.string(), "MOVED ")
 }
 
 // IsAsk checks if it is a redis ASK message and returns ask address.
 func (r *RedisError) IsAsk() (addr string, ok bool) {
-	if ok = strings.HasPrefix(r.string(), "ASK"); ok {
-		addr = fixIPv6HostPort(strings.Split(r.string(), " ")[2])
-	}
-	return
+	return parseSlotRedirect(r.string(), "ASK ")
 }
 
 // IsRedirect checks if it is a redis REDIRECT message and returns redirect address.
 func (r *RedisError) IsRedirect() (addr string, ok bool) {
-	if ok = strings.HasPrefix(r.string(), "REDIRECT"); ok {
-		addr = fixIPv6HostPort(strings.Split(r.string(), " ")[1])
+	if target, found := strings.CutPrefix(r.string(), "REDIRECT "); found && target != "" && strings.IndexByte(target, ' ') < 0 {
+		return fixIPv6HostPort(target), true
 	}
-	return
+	return "", false
+}
+
+func parseSlotRedirect(msg, prefix string) (addr string, ok bool) {
+	if rest, found := strings.CutPrefix(msg, prefix); found {
+		if slot, target, found := strings.Cut(rest, " "); found && isDecimalDigits(slot) && target != "" && strings.IndexByte(target, ' ') < 0 {
+			return fixIPv6HostPort(target), true
+		}
+	}
+	return "", false
+}
+
+func isDecimalDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func fixIPv6HostPort(addr string) string {
