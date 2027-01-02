@@ -290,6 +290,17 @@ func TestForEachMaster(t *testing.T) {
 	})
 }
 
+func TestFTSearchWithArgsDefaultSortOrder(test *testing.T) {
+	client := mock.NewClient(gomock.NewController(test))
+	client.EXPECT().Do(gomock.Any(), mock.Match("FT.SEARCH", "idx", "*", "SORTBY", "price")).
+		Return(mock.Result(mock.RedisArray(mock.RedisInt64(0))))
+
+	options := &FTSearchOptions{SortBy: []FTSearchSortBy{{FieldName: "price"}}}
+	if err := NewAdapter(client).FTSearchWithArgs(context.Background(), "idx", "*", options).Err(); err != nil {
+		test.Fatal(err)
+	}
+}
+
 func TestGetExZeroExpirationPersists(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
