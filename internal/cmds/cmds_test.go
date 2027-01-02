@@ -95,9 +95,11 @@ func TestCacheable_MGetCacheKey(t *testing.T) {
 }
 
 func TestCacheable_MGetCacheCmd(t *testing.T) {
-	if cmd := Cacheable(NewMGetCompleted([]string{"MGET", "K"})); MGetCacheCmd(cmd) != "GET" {
-		t.Fatalf("should be GET")
+	if cmd := Cacheable(NewMGetCompleted([]string{"MGET", "K"})); MGetCacheCmd(cmd) != "MGET" {
+		t.Fatalf("should be MGET")
 	}
+	// Plain MGET results must not share an entry with GET results because they
+	// differ for keys holding a non-string type.
 	// JSON.MGET single-key entries must be stored under the same cache command
 	// as the equivalent cacheable JSON.GET command.
 	jsonMGet := Cacheable(NewMGetCompleted([]string{"JSON.MGET", "K", "$"}))
