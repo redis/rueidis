@@ -331,7 +331,9 @@ func appendCachePart(sb *strings.Builder, s string) {
 	sb.WriteString(s)
 }
 
-// MGetCacheCmd returns the cache command of the MGET singular command
+// MGetCacheCmd returns the cache command of the MGET singular command.
+// Plain MGET entries use their own command namespace because MGET returns a
+// nil element for a wrong-type key, while GET returns a WRONGTYPE error.
 func MGetCacheCmd(c Cacheable) string {
 	if c.cs.s[0][0] == 'J' {
 		path := c.cs.s[len(c.cs.s)-1]
@@ -341,7 +343,7 @@ func MGetCacheCmd(c Cacheable) string {
 		appendCachePart(&sb, path)
 		return sb.String()
 	}
-	return "GET"
+	return "MGET"
 }
 
 // MGetCacheKey returns the cache key of the MGET singular command

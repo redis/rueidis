@@ -2814,14 +2814,19 @@ func TestClientSideCachingMGet(t *testing.T) {
 				t.Errorf("unexpected cached mget response, expected %v, got %v", i+1, v.intlen)
 			}
 		}
-		if ttl := p.cache.(*lru).GetTTL("a1", "GET"); !roughly(ttl, time.Second) {
+		if ttl := p.cache.(*lru).GetTTL("a1", "MGET"); !roughly(ttl, time.Second) {
 			t.Errorf("unexpected ttl %v", ttl)
 		}
-		if ttl := p.cache.(*lru).GetTTL("a2", "GET"); !roughly(ttl, time.Second*2) {
+		if ttl := p.cache.(*lru).GetTTL("a2", "MGET"); !roughly(ttl, time.Second*2) {
 			t.Errorf("unexpected ttl %v", ttl)
 		}
-		if ttl := p.cache.(*lru).GetTTL("a3", "GET"); !roughly(ttl, time.Second*3) {
+		if ttl := p.cache.(*lru).GetTTL("a3", "MGET"); !roughly(ttl, time.Second*3) {
 			t.Errorf("unexpected ttl %v", ttl)
+		}
+		for _, key := range []string{"a1", "a2", "a3"} {
+			if ttl := p.cache.(*lru).GetTTL(key, "GET"); ttl != -2 {
+				t.Errorf("unexpected GET entry ttl for %s: %v", key, ttl)
+			}
 		}
 		if v.IsCacheHit() {
 			atomic.AddUint64(&hits, 1)
@@ -2863,7 +2868,7 @@ func TestClientSideCachingMGet(t *testing.T) {
 	}()
 
 	for {
-		if p.cache.(*lru).GetTTL("a1", "GET") == -2 && p.cache.(*lru).GetTTL("a3", "GET") == -2 {
+		if p.cache.(*lru).GetTTL("a1", "MGET") == -2 && p.cache.(*lru).GetTTL("a3", "MGET") == -2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -2883,13 +2888,13 @@ func TestClientSideCachingMGet(t *testing.T) {
 	if arr[2].intlen != 30 {
 		t.Errorf("unexpected cached mget response, expected %v, got %v", 30, arr[2].intlen)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a1", "GET"); !roughly(ttl, time.Second*10) {
+	if ttl := p.cache.(*lru).GetTTL("a1", "MGET"); !roughly(ttl, time.Second*10) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a2", "GET"); !roughly(ttl, time.Second*2) {
+	if ttl := p.cache.(*lru).GetTTL("a2", "MGET"); !roughly(ttl, time.Second*2) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
-	if ttl := p.cache.(*lru).GetTTL("a3", "GET"); !roughly(ttl, time.Second*30) {
+	if ttl := p.cache.(*lru).GetTTL("a3", "MGET"); !roughly(ttl, time.Second*30) {
 		t.Errorf("unexpected ttl %v", ttl)
 	}
 }
@@ -3079,10 +3084,10 @@ func TestClientSideCachingExecAbortMGet(t *testing.T) {
 		if v.IsCacheHit() {
 			t.Errorf("unexpected cache hit")
 		}
-		if v, entry := p.cache.Flight(pair[0], "GET", time.Second, time.Now()); v.typ != 0 || entry != nil {
+		if v, entry := p.cache.Flight(pair[0], "MGET", time.Second, time.Now()); v.typ != 0 || entry != nil {
 			t.Errorf("unexpected cache value and entry %v %v", v, entry)
 		}
-		if v, entry := p.cache.Flight(pair[1], "GET", time.Second, time.Now()); v.typ != 0 || entry != nil {
+		if v, entry := p.cache.Flight(pair[1], "MGET", time.Second, time.Now()); v.typ != 0 || entry != nil {
 			t.Errorf("unexpected cache value and entry %v %v", v, entry)
 		}
 	}
@@ -3100,10 +3105,10 @@ func TestClientSideCachingWithNonRedisErrorMGet(t *testing.T) {
 	if v.IsCacheHit() {
 		t.Errorf("unexpected cache hit")
 	}
-	if v, entry := p.cache.Flight("a1", "GET", time.Second, time.Now()); v.typ != 0 || entry != nil {
+	if v, entry := p.cache.Flight("a1", "MGET", time.Second, time.Now()); v.typ != 0 || entry != nil {
 		t.Errorf("unexpected cache value and entry %v %v", v, entry)
 	}
-	if v, entry := p.cache.Flight("a2", "GET", time.Second, time.Now()); v.typ != 0 || entry != nil {
+	if v, entry := p.cache.Flight("a2", "MGET", time.Second, time.Now()); v.typ != 0 || entry != nil {
 		t.Errorf("unexpected cache value and entry %v %v", v, entry)
 	}
 }
@@ -3113,12 +3118,12 @@ func TestClientSideCachingWithSideChannelMGet(t *testing.T) {
 	p, _, _, closeConn := setup(t, ClientOption{})
 	closeConn()
 
-	p.cache.Flight("a1", "GET", 10*time.Second, time.Now())
+	p.cache.Flight("a1", "MGET", 10*time.Second, time.Now())
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		m := strmsg('+', "OK")
 		m.setExpireAt(time.Now().Add(10 * time.Millisecond).UnixMilli())
-		p.cache.Update("a1", "GET", m)
+		p.cache.Update("a1", "MGET", m)
 	}()
 
 	v, _ := p.DoCache(context.Background(), Cacheable(cmds.NewMGetCompleted([]string{"MGET", "a1"})), 10*time.Second).AsStrSlice()
@@ -3132,10 +3137,10 @@ func TestClientSideCachingWithSideChannelErrorMGet(t *testing.T) {
 	p, _, _, closeConn := setup(t, ClientOption{})
 	closeConn()
 
-	p.cache.Flight("a1", "GET", 10*time.Second, time.Now())
+	p.cache.Flight("a1", "MGET", 10*time.Second, time.Now())
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		p.cache.Cancel("a1", "GET", io.EOF)
+		p.cache.Cancel("a1", "MGET", io.EOF)
 	}()
 
 	_, err := p.DoCache(context.Background(), Cacheable(cmds.NewMGetCompleted([]string{"MGET", "a1"})), 10*time.Second).ToMessage()
